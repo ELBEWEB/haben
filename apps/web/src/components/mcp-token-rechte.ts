@@ -306,7 +306,7 @@ export const ERWEITERTE_RECHTE: readonly ErweitertesRecht[] = [
   },
 ];
 
-const WEITERE_RECHTE_UEBERSICHT = "Festschreiben, Mahnen, Fremdrechnungen, Vorlagen, Bank-Import, Kontoauszüge, Webhooks, Adressbuch, Belege";
+const WEITERE_RECHTE_UEBERSICHT = "Bankabruf, Festschreiben, Mahnen, Vorlagen, Bank-Import, Webhooks und mehr";
 
 /** Alle in der Oberfläche abgebildeten Scopes (mit etwaigen Doppelten, damit der Vollständigkeitstest sie findet) */
 export function alleAbgebildetenScopes(): TokenScope[] {
@@ -370,9 +370,7 @@ export function erweiterteKurzstatus(selected: ReadonlySet<TokenScope>): string 
 }
 
 /** Zusammenfassung über dem Knopf „Token anlegen“ */
-export function rechteZaehlerText(anzahl: number): string {
-  return anzahl === 1 ? "1 Recht gewählt" : `${anzahl} Rechte gewählt`;
-}
+export const rechteZaehlerText = (anzahl: number): string => (anzahl === 1 ? "1 Recht gewählt" : `${anzahl} Rechte gewählt`);
 
 const KURZ_LABELS: ReadonlyMap<string, string> = new Map<string, string>([
   ...[MCP_BEREICH, ...REST_BEREICHE].flatMap((bereich) =>
@@ -384,9 +382,7 @@ const KURZ_LABELS: ReadonlyMap<string, string> = new Map<string, string>([
 ]);
 
 /** Kompakte Darstellung eines Rechts in der Liste bestehender Tokens ohne wiederholtes „API:“ */
-export function kurzLabelFuerScope(scope: string): string {
-  return KURZ_LABELS.get(scope) ?? scope;
-}
+export const kurzLabelFuerScope = (scope: string): string => KURZ_LABELS.get(scope) ?? scope;
 
 /**
  * Rechte eines Tokens in einer Zeile, die des KI-Assistenten zuerst und zusammen. Der Bankabruf schließt das Lesen ein, sein

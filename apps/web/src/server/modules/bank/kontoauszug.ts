@@ -6,11 +6,11 @@ import { removeFiles } from "../../datei-entfernen.ts";
 import { withActor } from "../../db/actor.ts";
 import { fileInUse, lockFileUse } from "../../db/file-in-use.ts";
 import { schema, type Tx } from "../../db/index.ts";
-import { type FileProblem, MAX_DOCUMENT_SIZE } from "../../grenzen.ts";
-import { sha256Of, sniff, storeFile } from "../../storage.ts";
+import type { FileProblem } from "../../grenzen.ts";
+import { storeFile } from "../../storage.ts";
 import { today } from "../../today.ts";
 import { BankError } from "./bank-error.ts";
-import { type BankDatei, dateiPruefen } from "./datei-pruefen.ts";
+import { type BankDatei, dateiProblem, dateiPruefen } from "./datei-pruefen.ts";
 
 /*
  * Kontoauszug als Datei mit seinen Umsätzen (#2546): als Entwurf anlegen, ändern oder löschen, festschreiben und
@@ -44,26 +44,10 @@ export const auszugAendernSchema = z.object({ id: z.uuid(), ...angaben }).refine
 
 export type AuszugAnlegenInput = z.input<typeof auszugAnlegenSchema>;
 export type AuszugAendernInput = z.input<typeof auszugAendernSchema>;
-export type AuszugDatei = { bytes: Uint8Array; filename: string };
-
-const ERLAUBT = new Set(["pdf", "jpeg", "png"]);
+export type AuszugDatei = BankDatei;
 
 /** Was gegen die Datei spricht, am Inhalt geprüft; die REST-API wählt danach den Status (#3867) */
-export function auszugDateiProblem(file: AuszugDatei): FileProblem | null {
-  if (file.bytes.byteLength === 0) return { kind: "leer", message: `${file.filename}: Die Datei ist leer.` };
-  if (file.bytes.byteLength > MAX_DOCUMENT_SIZE) return { kind: "zu_gross", message: `${file.filename}: größer als 20 MB.` };
-  const typ = sniff(file.bytes);
-  if (!typ || !ERLAUBT.has(typ.kind)) return { kind: "format", message: `${file.filename}: Als Kontoauszug sind PDF, JPEG und PNG erlaubt.` };
-  return null;
-}
-
-function geprueft(file: AuszugDatei): { sha256: string; mimeType: string; filename: string } {
-  const problem = auszugDateiProblem(file);
-  if (problem) throw new BankError(problem.message);
-  const typ = sniff(file.bytes)!;
-  const name = (file.filename.split(/[\\/]/).pop() ?? "").replace(/\p{Cc}/gu, "").trim();
-  return { sha256: sha256Of(file.bytes), mimeType: typ.mimeType, filename: name.slice(-200) || "Kontoauszug" };
-}
+export const auszugDateiProblem = (file: AuszugDatei): FileProblem | null => dateiProblem(file, "Kontoauszug");
 
 /** Konto sperren, wie beim Ausschließen: beide reihen sich dahinter ein */
 async function kontoSperren(tx: Tx, accountId: string) {
