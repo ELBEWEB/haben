@@ -24,13 +24,26 @@ export function isQuarter({ month }: VatPeriod): boolean {
   return month >= 41 && month <= 44;
 }
 
+/**
+ * Das Kalenderjahr als Zeitraum-Schlüssel, nur für die jährliche Zusammenfassende Meldung (§ 18a Abs. 9 UStG) und den
+ * Jahresausgleich nach dem Fahrtenbuch (#1092); eine Voranmeldung für das Jahr gibt es nicht. Der Schlüssel folgt auf die
+ * Quartale wie im ELSTER-Feld `quart` der Meldung (1–4 Quartale, 5 Jahr).
+ */
+export const ZM_JAHR = 45;
+
+/** Kalenderjahr der Zusammenfassenden Meldung (Zeitraum 45)? */
+export function isZmJahr({ month }: VatPeriod): boolean {
+  return month === ZM_JAHR;
+}
+
 /** Quartal eines Monats als Zeitraum-Schlüssel: März → 41, Oktober → 44 */
 export function quarterOfMonth(month: number): number {
   return 40 + Math.ceil(month / 3);
 }
 
-/** Die Monate eines Voranmeldungszeitraums: ein Monat oder die drei eines Quartals */
+/** Die Monate eines Zeitraums: ein Monat, die drei eines Quartals oder die zwölf des Kalenderjahres */
 export function monthsOfPeriod(period: VatPeriod): VatPeriod[] {
+  if (isZmJahr(period)) return monthsFrom({ year: period.year, month: 1 }, 12);
   if (!isQuarter(period)) return [period];
   const first = (period.month - 41) * 3 + 1;
   return [first, first + 1, first + 2].map((month) => ({ year: period.year, month }));
@@ -52,13 +65,40 @@ export function periodRange(period: VatPeriod): { start: string; end: string } {
 
 export const MONTHS = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"] as const;
 
-/** „Oktober 2026“, für Quartale „4. Quartal 2026“ */
+/** „Oktober 2026“, für Quartale „4. Quartal 2026“, für das Jahr „Kalenderjahr 2026“ */
 export function periodLabel({ year, month }: VatPeriod): string {
+  if (month === ZM_JAHR) return `Kalenderjahr ${year}`;
   return month >= 41 ? `${month - 40}. Quartal ${year}` : `${MONTHS[month - 1]} ${year}`;
 }
 
-/** "2026-10", für Quartale "2026-Q4" */
+/**
+ * Mehrere Zeiträume eines Jahres, aufeinanderfolgende zusammengefasst: „März und April 2025“, „Januar bis Juni 2025“,
+ * Läufe mit Komma getrennt. Monate und Quartale bilden getrennte Läufe.
+ */
+export function periodsLabel(periods: readonly VatPeriod[]): string {
+  const laeufe: VatPeriod[][] = [];
+  for (const period of periods) {
+    const lauf = laeufe.at(-1);
+    const vorher = lauf?.at(-1);
+    const folgt = vorher && vorher.year === period.year && vorher.month + 1 === period.month && isQuarter(vorher) === isQuarter(period);
+    if (lauf && folgt) lauf.push(period);
+    else laeufe.push([period]);
+  }
+  return laeufe.map(laufLabel).join(", ");
+}
+
+/** „März 2025“, „März und April 2025“, „Januar bis Juni 2025“, „1. und 2. Quartal 2025“ */
+function laufLabel(lauf: readonly VatPeriod[]): string {
+  const first = lauf[0]!;
+  const last = lauf.at(-1)!;
+  if (lauf.length === 1) return periodLabel(first);
+  const name = (p: VatPeriod) => (isQuarter(p) ? `${p.month - 40}.` : MONTHS[p.month - 1]);
+  return `${name(first)} ${lauf.length === 2 ? "und" : "bis"} ${periodLabel(last)}`;
+}
+
+/** "2026-10", für Quartale "2026-Q4", für das Jahr "2026" */
 export function periodKey({ year, month }: VatPeriod): string {
+  if (month === ZM_JAHR) return String(year);
   return month >= 41 ? `${year}-Q${month - 40}` : `${year}-${String(month).padStart(2, "0")}`;
 }
 

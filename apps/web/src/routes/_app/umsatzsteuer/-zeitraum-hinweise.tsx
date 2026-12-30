@@ -1,21 +1,14 @@
-import { periodKey, quarterOfMonth } from "@haben/core";
+import { isZmJahr, periodKey } from "@haben/core";
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { EricHinweis } from "../../../components/EricHinweis.tsx";
 import { Icon } from "../../../components/Icon.tsx";
 import type { PageData } from "./-zeitraum-quellen.tsx";
 import { FirmendatenFehlen } from "../../../components/FirmendatenFehlen.tsx";
+import { VORPRUEFUNG_ZIEL_NAME, vorpruefungZiel } from "../../../lib/vorpruefung-ziel.ts";
 import { NewTabLink } from "../../../components/NewTabLink.tsx";
 
-const ELSTER_ABGABE_DOCS = "https://haben.app/elster-abgabe.html";
-
-const ZIEL = {
-  "/bank": "Zur Bank",
-  "/belege": "Zu den Belegen",
-  "/rechnungen": "Zu den Rechnungen",
-  "/konten": "Zu den Konten",
-  "/buchungen": "Zu den Buchungen",
-} as const;
+const ELSTER_ABGABE_DOCS = "https://haben.app/elster-mein-elster.html#xml-import-in-mein-elster";
 
 /**
  * Die Hinweise über den Kennzahlen (#1253). Was das Senden hindert oder Zahlen verfälscht, bleibt je ein eigener Hinweis:
@@ -28,16 +21,7 @@ export function ZeitraumHinweise({ data }: { data: PageData }) {
   const vorpruefung = offen ? data.preflight : [];
   const mitLink = (issue: PageData["preflight"][number]) => (
     <>
-      {issue.text}{" "}
-      {issue.link === "/belege" ? (
-        <Link to="/belege" search={{ status: issue.belegFilter ?? "pruefen" }}>
-          {ZIEL[issue.link]}
-        </Link>
-      ) : (
-        <Link to={issue.link} search={issue.link === "/bank" ? { konto: "alle" } : undefined}>
-          {ZIEL[issue.link]}
-        </Link>
-      )}
+      {issue.text} <Link {...vorpruefungZiel(issue, data.period)}>{VORPRUEFUNG_ZIEL_NAME[issue.link]}</Link>
     </>
   );
   const ruhig: { key: string; inhalt: ReactNode }[] = vorpruefung
@@ -48,14 +32,9 @@ export function ZeitraumHinweise({ data }: { data: PageData }) {
       key: "zm",
       inhalt: (
         <>
-          {data.figures.kz41 !== 0 ? "Leistungen und Lieferungen ins EU-Ausland (Kz 21, 41)" : "Leistungen ins EU-Ausland (Kz 21)"} meldest du je Quartal
-          zusätzlich dem BZSt.{" "}
-          <Link
-            to="/umsatzsteuer/zm/$quartal"
-            params={{
-              quartal: periodKey({ year: data.period.year, month: data.period.month >= 41 ? data.period.month : quarterOfMonth(data.period.month) }),
-            }}
-          >
+          {data.figures.kz41 !== 0 ? "Leistungen und Lieferungen ins EU-Ausland (Kz 21, 41)" : "Leistungen ins EU-Ausland (Kz 21)"} meldest du{" "}
+          {isZmJahr(data.zmZeitraum) ? "einmal im Jahr" : "je Quartal"} zusätzlich dem BZSt.{" "}
+          <Link to="/umsatzsteuer/zm/$quartal" params={{ quartal: periodKey(data.zmZeitraum) }}>
             Zur Zusammenfassenden Meldung
           </Link>
         </>
@@ -111,5 +90,25 @@ export function ZeitraumHinweise({ data }: { data: PageData }) {
         </div>
       )}
     </>
+  );
+}
+
+/**
+ * Ob ein Kleinunternehmer den Zeitraum meldet: `pflichtig` wie bei den Fristen. Schuldet er darin Steuer und ist er trotzdem
+ * nicht zu melden, passt er nicht zur Einstellung (`periodProblem` sagt es) oder liegt vor der ersten Voranmeldung aus Haben;
+ * „keine Voranmeldung“ stünde dann neben einer Zahllast. Eine gesendete (`gesendet`, auch im Entwurf ihrer Berichtigung) ist
+ * zu berichtigen, auch wenn eine Gutschrift die Steuer danach aufhebt
+ */
+export function KleinunternehmerHinweis({ pflichtig, schuldetSelbst, gesendet }: { pflichtig: boolean; schuldetSelbst: boolean; gesendet: boolean }) {
+  if (!pflichtig && (schuldetSelbst || gesendet)) return null;
+  return (
+    <div className="banner banner-info" role="status">
+      <Icon name="info" />
+      <span>
+        {pflichtig
+          ? "Auch als Kleinunternehmer (§ 19 UStG) gibst du für diesen Zeitraum eine Voranmeldung ab, weil du darin selbst Umsatzsteuer schuldest, etwa für Leistungen ausländischer Unternehmer an dich (Reverse Charge) oder für Ware aus der EU (innergemeinschaftlicher Erwerb). Das verlangt §\u00a018 Abs.\u00a04a UStG."
+          : "Für diesen Zeitraum ist keine Steuer gebucht, die du selbst schuldest, etwa für Leistungen ausländischer Unternehmer an dich (Reverse Charge) oder für Ware aus der EU (innergemeinschaftlicher Erwerb). Dann gibst du als Kleinunternehmer (§ 19 UStG) in der Regel keine Voranmeldung ab. Nötig ist sie bei Ist-Versteuerung für eine Leistung aus der Zeit vor deinem Wechsel, die dir jetzt bezahlt wird."}
+      </span>
+    </div>
   );
 }

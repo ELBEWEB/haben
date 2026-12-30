@@ -49,19 +49,28 @@ export interface LayoutVorlagen {
   mahnung: string;
 }
 
-export interface EingebautesLayout {
+/** Woraus man bei einem Layout wählt, eingebaut oder selbst beschrieben (layout-angabe.ts) */
+export interface LayoutWahl {
+  optionen: readonly LayoutOption[];
+  /** Erlaubte Stellen des Logos; fehlt = alle */
+  logo?: readonly LogoPosition[];
+}
+
+export interface EingebautesLayout extends LayoutWahl {
   id: string;
   name: string;
   beschreibung: string;
   vorlagen: LayoutVorlagen;
   vorgaben: LayoutVorgaben;
   logo: readonly LogoPosition[];
-  optionen: readonly LayoutOption[];
   /** Fehlt = als Spalte */
   pflichtangaben?: PflichtangabenStelle;
 }
 
 export const MAX_LAYOUT_OPTIONEN = 3;
+
+/** Alle Stellen für das Logo, wie die Gestaltung sie zeigt */
+export const LOGO_STELLEN = ["links", "mitte", "rechts"] as const satisfies readonly LogoPosition[];
 
 const vorlagen = (name: string): LayoutVorlagen => ({ beleg: `layout-${name}.typ`, mahnung: `layout-${name}-mahnung.typ` });
 
@@ -72,7 +81,7 @@ export const EINGEBAUTE_LAYOUTS: readonly EingebautesLayout[] = [
   {
     id: "klar",
     name: "Klar",
-    beschreibung: "Schlicht und serifenlos, Kerndaten an einer feinen Linie oder auf einer Karte in der Akzentfarbe",
+    beschreibung: "Schlicht und serifenlos, Kerndaten an einer feinen Linie, auf einer Karte oder als Kacheln in der Akzentfarbe",
     vorlagen: vorlagen("klar"),
     vorgaben: { font: "inter", accent: DEFAULT_ACCENT },
     logo: ["rechts", "links", "mitte"],
@@ -95,6 +104,7 @@ export const EINGEBAUTE_LAYOUTS: readonly EingebautesLayout[] = [
       kerndaten([
         { id: "linie", name: "Mit Linie", wenn: { fassung: ["standard"] }, vorlagen: vorlagen("klar") },
         { id: "karte", name: "Auf Karte", wenn: { fassung: ["standard"] }, vorlagen: vorlagen("klar-karte") },
+        { id: "kacheln", name: "Als Kacheln", wenn: { fassung: ["standard"] }, vorlagen: vorlagen("klar-karte") },
       ]),
     ],
   },
@@ -122,12 +132,20 @@ export const EINGEBAUTE_LAYOUTS: readonly EingebautesLayout[] = [
           { id: "mit", name: "Mit" },
         ],
       },
+      {
+        id: "gesamtbetrag",
+        name: "Gesamtbetrag",
+        werte: [
+          { id: "unten", name: "Unter den Positionen" },
+          { id: "oben", name: "Neben der Überschrift" },
+        ],
+      },
     ],
   },
   {
     id: "strukturiert",
     name: "Strukturiert",
-    beschreibung: "Tabellen mit Gitter, weitere Referenzen als eigener Block, für viele Angaben",
+    beschreibung: "Tabellen mit Gitter oder Streifen, weitere Referenzen als eigener Block, für viele Angaben",
     vorlagen: vorlagen("strukturiert"),
     vorgaben: { font: "plex-sans", accent: DEFAULT_ACCENT },
     logo: ["rechts", "links", "mitte"],
@@ -138,6 +156,14 @@ export const EINGEBAUTE_LAYOUTS: readonly EingebautesLayout[] = [
         werte: [
           { id: "gitter", name: "Als Tabelle" },
           { id: "kasten", name: "Im Kasten" },
+        ],
+      },
+      {
+        id: "tabelle",
+        name: "Tabelle",
+        werte: [
+          { id: "gitter", name: "Mit Gitter" },
+          { id: "streifen", name: "Mit Streifen" },
         ],
       },
     ],
@@ -162,6 +188,14 @@ export const EINGEBAUTE_LAYOUTS: readonly EingebautesLayout[] = [
         { id: "liste", name: "Liste" },
         { id: "zweispaltig", name: "Zweispaltig", wenn: { fuss: ["unten"] } },
       ]),
+      {
+        id: "gesamtbetrag",
+        name: "Gesamtbetrag",
+        werte: [
+          { id: "schlicht", name: "Schlicht" },
+          { id: "doppelt", name: "Doppelt unterstrichen" },
+        ],
+      },
     ],
   },
   {
@@ -203,7 +237,7 @@ export const wertErlaubt = (wert: LayoutOptionWert, frueher: Readonly<Record<str
  * Optionen eines Layouts aufgelöst: der gewählte Wert, wenn es ihn gibt und er erlaubt ist, sonst der erste erlaubte.
  * Unbekannte Optionen und solche ohne erlaubten Wert fallen weg.
  */
-export function layoutOptionen(layout: EingebautesLayout, gewaehlt: Readonly<Record<string, string>> = {}): Record<string, string> {
+export function layoutOptionen(layout: LayoutWahl, gewaehlt: Readonly<Record<string, string>> = {}): Record<string, string> {
   const aufgeloest: Record<string, string> = {};
   for (const option of layout.optionen) {
     const erlaubt = option.werte.filter((wert) => wertErlaubt(wert, aufgeloest));
@@ -213,7 +247,7 @@ export function layoutOptionen(layout: EingebautesLayout, gewaehlt: Readonly<Rec
   return aufgeloest;
 }
 
-const gewaehlteWerte = (layout: EingebautesLayout, optionen: Readonly<Record<string, string>>) =>
+const gewaehlteWerte = (layout: LayoutWahl, optionen: Readonly<Record<string, string>>) =>
   layout.optionen.flatMap((option) => option.werte.filter((wert) => wert.id === optionen[option.id]));
 
 /** Vorlagen für die aufgelösten Optionen: die eines Werts, der sie bestimmt, sonst die des Layouts */
@@ -232,21 +266,27 @@ export function layoutPflichtangaben(layout: EingebautesLayout, optionen: Readon
 }
 
 /** Erlaubte Stellen für das Logo bei den aufgelösten Optionen */
-export function layoutLogo(layout: EingebautesLayout, optionen: Readonly<Record<string, string>>): readonly LogoPosition[] {
-  return gewaehlteWerte(layout, optionen).find((wert) => wert.logo)?.logo ?? layout.logo;
+export function layoutLogo(layout: LayoutWahl, optionen: Readonly<Record<string, string>>): readonly LogoPosition[] {
+  return gewaehlteWerte(layout, optionen).find((wert) => wert.logo)?.logo ?? layout.logo ?? LOGO_STELLEN;
 }
 
 /** Stelle des Logos: die gewählte, wenn das Layout sie erlaubt, sonst die erste erlaubte */
-export function logoStelle(layout: EingebautesLayout, optionen: Readonly<Record<string, string>>, gewaehlt: LogoPosition): LogoPosition {
+export function logoStelle(layout: LayoutWahl, optionen: Readonly<Record<string, string>>, gewaehlt: LogoPosition): LogoPosition {
   const erlaubt = layoutLogo(layout, optionen);
   return erlaubt.includes(gewaehlt) ? gewaehlt : (erlaubt[0] ?? gewaehlt);
 }
 
-/** Gespeicherte Wahl ohne Unbekanntes: nur Layouts, Optionen und Werte aus dem Katalog; gesperrte Werte bleiben gespeichert */
-export function bekannteLayoutOptionen(gewaehlt: Readonly<Record<string, Readonly<Record<string, string>>>>): Record<string, Record<string, string>> {
+/**
+ * Gespeicherte Wahl ohne Unbekanntes: nur Layouts, Optionen und Werte aus dem Katalog oder aus den Angaben eigener Layouts
+ * (eigene, nach ID); gesperrte Werte bleiben gespeichert
+ */
+export function bekannteLayoutOptionen(
+  gewaehlt: Readonly<Record<string, Readonly<Record<string, string>>>>,
+  eigene: ReadonlyMap<string, LayoutWahl> = new Map(),
+): Record<string, Record<string, string>> {
   const ergebnis: Record<string, Record<string, string>> = {};
   for (const [id, werte] of Object.entries(gewaehlt)) {
-    const layout = eingebautesLayout(id);
+    const layout = eingebautesLayout(id) ?? eigene.get(id);
     if (!layout) continue;
     ergebnis[id] = Object.fromEntries(
       layout.optionen.flatMap((option) => (option.werte.some((wert) => wert.id === werte[option.id]) ? [[option.id, werte[option.id]!]] : [])),
@@ -265,10 +305,11 @@ export interface OptionZurWahl {
 }
 
 /** Optionen für die Gestaltung: je Option der aufgelöste Wert und welche Werte bei den früheren erlaubt sind; ohne erlaubten Wert fällt sie weg */
-export function optionenZurWahl(layout: EingebautesLayout, gewaehlt: Readonly<Record<string, string>> = {}): OptionZurWahl[] {
+export function optionenZurWahl(layout: LayoutWahl, gewaehlt: Readonly<Record<string, string>> = {}): OptionZurWahl[] {
   const aufgeloest = layoutOptionen(layout, gewaehlt);
   return layout.optionen.flatMap((option) => {
-    const wert = aufgeloest[option.id];
+    // Eine eigene ID wie „constructor“ träfe sonst, was jedes Objekt erbt
+    const wert = Object.hasOwn(aufgeloest, option.id) ? aufgeloest[option.id] : undefined;
     if (wert === undefined) return [];
     const werte = option.werte.map(({ id, name, ...rest }) => ({ id, name, erlaubt: wertErlaubt({ id, name, ...rest }, aufgeloest) }));
     return [{ id: option.id, name: option.name, wert, werte }];

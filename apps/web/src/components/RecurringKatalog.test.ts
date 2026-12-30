@@ -2,6 +2,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LineState } from "../lib/editor-lines.ts";
+import { referenzWerte } from "../lib/referenzen.ts";
+import { INVOICE_PREVIEW } from "../lib/vorschau.ts";
 import type { ArticleOption } from "./ArticleCombobox.tsx";
 
 type Auswahl = { articles: ArticleOption[]; onPick: (article: ArticleOption) => void };
@@ -11,6 +13,8 @@ vi.mock("../server/functions/contacts.ts", () => ({ getContactDetail: vi.fn(), s
 vi.mock("../server/functions/bankverbindungen.ts", () => ({ getBankverbindungAuswahl: vi.fn() }));
 vi.mock("../server/functions/company.ts", () => ({ getKontaktVorgaben: vi.fn() }));
 vi.mock("../server/functions/markenprofile.ts", () => ({ getMarkenprofilAuswahl: vi.fn() }));
+vi.mock("./InvoiceAttachments.tsx", () => ({ InvoiceAttachments: () => null }));
+vi.mock("../server/functions/recurring.ts", () => ({ renderRecurringPreview: vi.fn() }));
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => ({ invalidate: async () => {} }),
@@ -29,6 +33,7 @@ vi.mock("./LinesCard.tsx", async (original) => {
 vi.mock("./use-vorlage-steuer.ts", async (original) => {
   const echt = await original<typeof import("./use-vorlage-steuer.ts")>();
   return {
+    ...echt,
     useVorlageSteuer: (props: Parameters<typeof echt.useVorlageSteuer>[0]) => {
       katalog.kundenwechsel = props.articles;
       return echt.useVorlageSteuer(props);
@@ -51,6 +56,7 @@ vi.mock("./ArticleCombobox.tsx", () => ({
   },
 }));
 
+import type { DocumentPreview } from "./DocumentPreview.tsx";
 import { LinesCard } from "./LinesCard.tsx";
 import { RecurringForm, type RecurringValues } from "./RecurringForm.tsx";
 import { lineState, parseLine } from "./RecurringLines.tsx";
@@ -70,6 +76,8 @@ const artikel: ArticleOption = {
   taxRate: 1900,
   priceIncludesTax: false,
   arbeitskosten: true,
+  requiredFields: [],
+  arbeitsanteil: { kind: "prozent", value: 6000 },
   discounts: [{ contactId: KUNDE, discount: { kind: "prozent", value: 1000 } }],
 };
 const kunde = { id: KUNDE, name: "Nordwerk GmbH", ort: "Hamburg", nummer: null, ustId: "", isCustomer: true, isSupplier: false, lastUsed: null };
@@ -79,20 +87,33 @@ const vorlage = (patch: Partial<RecurringValues> = {}): RecurringValues => ({
   ...{ name: "Wartungsvertrag", active: true, contactId: KUNDE, format: "zugferd", paymentTermDays: 14, intro: "", note: "" },
   ...{ propertyRetention: false, groupedNumbering: false, taxTreatment: "regulaer", taxDetails: null, exemptionReason: "", priceMode: "netto" },
   ...{ lines: [position], recurrence: "P1Y", nextDate: "2027-03-01", endDate: null, servicePeriod: "laufend", mode: "entwurf" },
-  ...{ sendByMail: false, paymentMethod: "ueberweisung", letterheadProfileId: null },
+  ...{ sendByMail: false, paymentMethod: "ueberweisung", letterheadProfileId: null, contactPersonId: null },
+  ...referenzWerte({}),
+  laufzeit: { minTermEnd: null, renewalMonths: null, noticePeriod: null },
   ...patch,
 });
+
+/** Ausgeblendet: Das Blatt prüft RecurringVorschau.test.ts */
+const vorschauAus = {
+  config: INVOICE_PREVIEW,
+  layoutRef: { current: null },
+  pinned: false,
+  overlayOpen: false,
+  paneMotion: null,
+} as unknown as DocumentPreview;
 
 const formular = (initial: RecurringValues, articles: ArticleOption[], language: "de" | "en" = "de") =>
   renderToStaticMarkup(
     createElement(RecurringForm, {
       initial,
+      contactPersons: [],
       articles,
       contacts: [{ ...kunde, language }],
       kostenstellen: [],
       kleinunternehmer: false,
       busy: false,
       run: async () => true,
+      preview: vorschauAus,
       onSubmit: async () => undefined,
     }),
   );
@@ -116,6 +137,12 @@ describe("Formular der Vorlage", () => {
     const html = formular(vorlage(), []);
     expect(html).not.toContain("data-katalog");
     expect(html).toContain('aria-label="Bezeichnung Position 1"');
+  });
+
+  it("fragt die Pflichtfelder des Artikels an der Position ab (#1142)", () => {
+    const mitArtikel = vorlage({ lines: [{ ...position, itemNumber: "W-100", description: "Wartung", detail: "Anlage: Halle 3" }] });
+    expect(formular(mitArtikel, [{ ...artikel, requiredFields: ["Anlage"] }])).toMatch(/<input[^>]*aria-label="Anlage zu Position 1"[^>]*value="Halle 3"/);
+    expect(formular(mitArtikel, [artikel])).not.toContain("Anlage zu Position 1");
   });
 
   it.each(["de", "en"] as const)("fügt Artikel in der Sprache des Kunden ein (%s)", (language) => {
@@ -205,6 +232,10 @@ describe("Artikel in die Karte „Positionen“ übernehmen", () => {
     expect(vorlage).toHaveLength(1);
     expect(vorlage[0]).toMatchObject({ ...werte, quantity: "1", discount: "" });
     expect(waehlen(ort, { mitRabatt: true })[0]).toMatchObject({ ...werte, discount: "10 %" });
+  });
+
+  it.each([false, true])("übernimmt den Arbeitsanteil des Artikels (mit Rabatt: %s, #3620)", (mitRabatt) => {
+    expect(waehlen("position", { mitRabatt })[0]!.arbeitsanteil?.replace(/\s/g, " ")).toBe("60 %");
   });
 
   it("füllt nur die gewählte Position", () => {

@@ -1,4 +1,4 @@
-import { amountError, direktMitKostenstelle, formatDecimal, parseEuro, type DirectBooking } from "@haben/core";
+import { amountError, formatDecimal, parseEuro, type DirectBooking } from "@haben/core";
 import { useState } from "react";
 import { BEZUGSJAHR_FEHLER, steuerangabe, steuerWahlFuer, type SteuerOptionen, type SteuerWahl } from "../../components/SteuerFelder.tsx";
 import { darlehenWahlFuer, type DarlehenOptionen, type DarlehenWahl } from "../../components/DarlehenFelder.tsx";
@@ -9,8 +9,9 @@ import { GbrPartnerSelect } from "../../components/GbrPartnerSelect.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { type Data, type Detail, itemTarget } from "./-bank-daten.ts";
 import { SplitTargetField, TeilNotiz, ZielFelder, signed } from "./-bank-aufteilen-felder.tsx";
+import { type Direktkonto, direktkontoZumBuchen } from "./-bank-eigenes-konto.tsx";
 import { ReassignmentField, reassignmentError, reassignmentId } from "./-bank-wiederzuordnung.tsx";
-import { sichtbareKostenwahl, type BankKostenwahl } from "./-bank-kostenstellen.tsx";
+import { darlehenVorgabe, mitKostenstellenWahl, sichtbareKostenwahl, type BankKostenwahl } from "./-bank-kostenstellen.tsx";
 import { AddButton } from "../../components/AddButton.tsx";
 import type { Zuordnung } from "./-bank-zuordnung-zustand.ts";
 
@@ -28,7 +29,7 @@ type SplitTargetPart =
   | { kind: "steuer"; amount: number; steuer: NonNullable<ReturnType<typeof steuerangabe>> }
   | { kind: "darlehen"; amount: number; darlehen: DarlehenWahl }
   | { kind: "kategorie"; amount: number; kategorie: KategorieWahl }
-  | { kind: DirectBooking; amount: number };
+  | { kind: DirectBooking; amount: number; ownAccountId?: string };
 
 export type SplitPart = SplitTargetPart & BankKostenwahl & { reassignsId?: string | null; partnerNumber?: number; note?: string };
 
@@ -46,6 +47,8 @@ export interface SplitRow {
   /** Nur bei "kategorie": Kategorie und Steuersatz */
   kategorie: KategorieWahl;
   kostenwahl?: BankKostenwahl;
+  /** Nur ohne Kategorie: eigenes Zins- oder Privatkonto (#3593) */
+  ownAccountId?: string;
   /** Nur ohne Rechnung oder Beleg (#2438) */
   note?: string;
 }
@@ -137,24 +140,54 @@ function privatJeTeil(privatKonto: boolean, row: SplitRow) {
   return privatKonto || row.target === "privat";
 }
 
-function toPart(row: SplitRow, amount: number, vorgabe: BankKostenwahl): SplitPart {
+type Konten = Pick<Direktkonto, "accounts" | "rechtsform">;
+
+export const direktkonto = (row: SplitRow, amount: number | null, konten: Konten): Direktkonto => ({
+  ...konten,
+  art: row.target,
+  amount,
+  id: row.ownAccountId,
+});
+
+function toPart(row: SplitRow, amount: number, vorgabe: BankKostenwahl, konten: Konten): SplitPart {
   const [type, id] = row.target.split(":");
   if (id) return itemTarget(type, id, amount);
   const angabe = steuerangabe(row.steuer);
   if (row.target === "steuer" && angabe) return { kind: "steuer", amount, steuer: angabe };
-  if (row.target === "darlehen") return { kind: "darlehen", amount, darlehen: row.darlehen };
-  const kostenwahl = direktMitKostenstelle(row.target) ? sichtbareKostenwahl(row.kostenwahl ?? {}, vorgabe) : undefined;
+  const kostenwahl = mitKostenstellenWahl(row.target) ? sichtbareKostenwahl(row.kostenwahl ?? {}, vorgabe) : undefined;
+  if (row.target === "darlehen") return { kind: "darlehen", amount, darlehen: row.darlehen, ...kostenwahl };
   if (row.target === "kategorie") return { kind: "kategorie", amount, kategorie: row.kategorie, ...kostenwahl };
-  return { kind: row.target as DirectBooking, amount, ...kostenwahl };
+  return { kind: row.target as DirectBooking, amount, ownAccountId: direktkontoZumBuchen(direktkonto(row, amount, konten)), ...kostenwahl };
 }
 
-function teilFuerBuchung(row: SplitRow, amount: number, detail: Pick<Detail, "privatKonto" | "reassignment">, vorgabe: BankKostenwahl): SplitPart {
+function teilFuerBuchung(
+  row: SplitRow,
+  amount: number,
+  detail: Pick<Detail, "privatKonto" | "reassignment">,
+  vorgabe: BankKostenwahl,
+  konten: Konten,
+): SplitPart {
   return {
-    ...toPart(row, amount, vorgabe),
+    ...toPart(row, amount, vorgabe, konten),
     partnerNumber: privatJeTeil(detail.privatKonto, row) ? row.partnerNumber : undefined,
     note: row.target.includes(":") ? undefined : row.note?.trim() || undefined,
     reassignsId: reassignmentId(row.reassignment, detail.reassignment, amount),
   };
+}
+
+/**
+ * Zeile nach einer Änderung. Die Wahl der Kostenstellen gehört beim Darlehen zu diesem Darlehen (#3672): Ein Wechsel zum
+ * oder vom Darlehen oder zu einem anderen beginnt wieder mit der Vorgabe.
+ */
+export function zeileGeaendert(row: SplitRow, patch: Partial<SplitRow>): SplitRow {
+  const zielart = patch.target !== undefined && (patch.target === "darlehen") !== (row.target === "darlehen");
+  const anderes = patch.darlehen !== undefined && patch.darlehen.loanId !== row.darlehen.loanId;
+  return { ...row, ...patch, ...((zielart || anderes) && { kostenwahl: {} }) };
+}
+
+/** Vorbelegung einer Zeile: beim Darlehen die des Darlehens, sonst die des Kontos */
+function vorgabeZu(row: SplitRow, kostenstellen: Data["kostenstellen"], darlehen: DarlehenOptionen, kostenVorgabe: BankKostenwahl) {
+  return row.target === "darlehen" ? darlehenVorgabe(kostenstellen, darlehen.loans, row.darlehen.loanId) : kostenVorgabe;
 }
 
 export function Aufteilen({ z }: { z: Zuordnung }) {
@@ -168,6 +201,7 @@ export function Aufteilen({ z }: { z: Zuordnung }) {
       splitCandidates={z.detail.splitCandidates}
       reassignmentDetail={z.detail}
       gesellschaft={z.gesellschaft}
+      konten={{ accounts: z.optionen.kategorieOptionen.ownAccounts ?? [], rechtsform: z.rechtsform }}
       gbrPartners={z.gbrPartners}
       {...z.optionen}
       busy={z.busy}
@@ -185,6 +219,7 @@ function SplitForm({
   splitCandidates,
   reassignmentDetail,
   gesellschaft,
+  konten,
   gbrPartners,
   directKinds,
   steuerOptionen,
@@ -203,6 +238,7 @@ function SplitForm({
   splitCandidates: SplitTarget[];
   reassignmentDetail: Pick<Detail, "transaction" | "reassignment" | "allocations" | "privatKonto">;
   gesellschaft: boolean;
+  konten: Konten;
   gbrPartners?: Data["gbrPartners"];
   directKinds: Data["directKinds"];
   steuerOptionen: SteuerOptionen;
@@ -228,7 +264,7 @@ function SplitForm({
   );
 
   function update(key: number, patch: Partial<SplitRow>) {
-    setRows((prev) => prev.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+    setRows((prev) => prev.map((r) => (r.key === key ? zeileGeaendert(r, patch) : r)));
   }
 
   return (
@@ -241,7 +277,9 @@ function SplitForm({
       onSubmit={(event) => {
         event.preventDefault();
         if (!check()) return;
-        onSubmit(rows.map((row, i) => teilFuerBuchung(row, parsed[i]!, reassignmentDetail, kostenVorgabe)));
+        onSubmit(
+          rows.map((row, i) => teilFuerBuchung(row, parsed[i]!, reassignmentDetail, vorgabeZu(row, kostenstellen, darlehenOptionen, kostenVorgabe), konten)),
+        );
       }}
     >
       <div className="section-label">Aufteilen</div>
@@ -308,7 +346,7 @@ function SplitForm({
           <ZielFelder
             row={row}
             amount={parsed[index] ?? null}
-            optionen={{ steuer: steuerOptionen, darlehen: darlehenOptionen, kategorie: kategorieOptionen, kostenstellen, kostenVorgabe }}
+            optionen={{ steuer: steuerOptionen, darlehen: darlehenOptionen, kategorie: kategorieOptionen, kostenstellen, kostenVorgabe, konten }}
             buchungstag={tx.bookingDate}
             error={(feld) => error(`${feld}-${row.key}`)}
             update={(patch) => update(row.key, patch)}

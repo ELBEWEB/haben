@@ -1,18 +1,32 @@
 import { type FintsClient, type FintsKonto, type FintsZugang, fintsClient, fintsKonten, fintsSynchronisieren, fintsTanVerfahren } from "@haben/import";
-import { and, desc, eq, inArray, isNotNull, isNull, min, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, max, min, or } from "drizzle-orm";
 import { z } from "zod";
 import { accountForIban, normalizeIban } from "./accounts.ts";
 import { BankError } from "./bank-error.ts";
 import { zustimmungenBeenden } from "./eb-verbindungen.ts";
+import { addDays } from "./abruf-beginn.ts";
+import { alsAbruf } from "./abruf-sperre.ts";
 import { kontenAbrufen } from "./fints-abruf.ts";
 import { fintsGeheimnisVerschluesseln } from "./fints-geheim.ts";
 import { fintsProduktOderFehler } from "./fints-produkt.ts";
-import { type FintsSchritt, mitTan, vorgangMerken } from "./fints-vorgang.ts";
-import { accountFetchFrom, fremdwaehrung, kontenUebernehmen, neuAngelegt, nichtMehrAbgerufen } from "./konto-uebernahme.ts";
+import { type FintsSchritt, imDialog, mitTan, vorgangMerken, vorgaengeBeenden } from "./fints-vorgang.ts";
+import { abzurufendeKonten, kontenOhneAbruf } from "./konto-stilllegen.ts";
+import {
+  accountFetchFrom,
+  type FetchFrom,
+  fremdwaehrung,
+  kontenUebernehmen,
+  neuAngelegt,
+  nichtMehrAbgerufen,
+  previousFetchFrom,
+  verbindungenSperren,
+} from "./konto-uebernahme.ts";
+import { uebernommeneVormerkungenLoeschen, verwaisteVormerkungenLoeschen } from "./vormerkungen.ts";
 import { withActor } from "../../db/actor.ts";
 import { db, schema, type Tx } from "../../db/index.ts";
 import type { BankConnectionAccount } from "../../db/schema.ts";
 import { today as todayInGermany } from "../../today.ts";
+import { hostOf, zielPruefen } from "../../ziel.ts";
 
 /*
  * Kontoabruf über FinTS (#654), Verbinden: Zugang prüfen, TAN-Verfahren wählen, Konten wählen, über die IBAN zuordnen
@@ -40,6 +54,8 @@ export const fintsVerbindenSchema = z.object({
   pin: z.string().min(1, "Die PIN fehlt.").max(100),
   /** Erster Abruf neuer Konten ab diesem Tag; fehlt = ab Jahresbeginn */
   fetchFrom: z.iso.date().nullish(),
+  /** Bei „Zugang ändern“: ob die Person den Tag im Formular stehen gelassen hat; fehlt beim Hinzufügen einer Bank */
+  fetchFromUnchanged: z.boolean().optional(),
 });
 
 interface Verbindung {
@@ -47,6 +63,7 @@ interface Verbindung {
   client: FintsClient;
   zugang: FintsZugang;
   fetchFrom: string | null;
+  fetchFromUnchanged: boolean | undefined;
   today: string;
 }
 
@@ -73,9 +90,11 @@ export async function fintsVerbinden(actor: string, input: z.input<typeof fintsV
   const produkt = fintsProduktOderFehler();
   const data = fintsVerbindenSchema.parse(input);
   if (data.fetchFrom && data.fetchFrom > today) throw new BankError("Der Abruf kann nicht in der Zukunft beginnen.");
+  await zielPruefen(hostOf(new URL(data.url)));
   const zugang: FintsZugang = { url: data.url, blz: data.blz, benutzer: data.benutzer, kundenId: data.kundenId || null, pin: data.pin };
-  const v: Verbindung = { actor, client: fintsClient(produkt, zugang), zugang, fetchFrom: data.fetchFrom ?? null, today };
-  return synchronisieren(v, () => verfahrenWaehlen(v));
+  const abruf = { fetchFrom: data.fetchFrom ?? null, fetchFromUnchanged: data.fetchFromUnchanged };
+  const v: Verbindung = { actor, client: fintsClient(produkt, zugang), zugang, ...abruf, today };
+  return imDialog(() => synchronisieren(v, () => verfahrenWaehlen(v)));
 }
 
 async function verfahrenWaehlen(v: Verbindung): Promise<FintsSchritt> {
@@ -178,6 +197,35 @@ async function fintsAbgerufenAb(tx: Tx, bankAccountId: string): Promise<string |
   return row?.von ?? null;
 }
 
+type MitKonten = Pick<typeof schema.fintsConnections.$inferSelect, "accounts">;
+
+/** Das Konto, wie es bisher verbunden ist. Wartet es bei einem anderen Zugang ohne gewählten Tag auf den ersten Abruf, gilt es als neu (#4211). */
+function bisherigesKonto(alle: MitKonten[], bisher: MitKonten | undefined, bankAccountId: string): BankConnectionAccount | undefined {
+  const konto = alle.flatMap((o) => o.accounts).find((a) => a.bankAccountId === bankAccountId);
+  const wartet = konto && !konto.syncedTo && !konto.fetchFrom;
+  return wartet && !bisher?.accounts.includes(konto) ? undefined : konto;
+}
+
+/**
+ * „Umsätze abrufen ab“ eines Kontos nach dem Verbinden. Lässt die Person den Tag bei „Zugang ändern“ stehen, behält jedes
+ * Konto seinen; für eines, das dazukommt, gilt er nur, wenn es keinen früheren Abruf gibt und keine Umsätze davor enden,
+ * sonst entstünde still eine Lücke (#4211).
+ */
+async function kontoAbrufTag(tx: Tx, v: Verbindung, bankAccountId: string, vorher: BankConnectionAccount | undefined): Promise<FetchFrom> {
+  const { fetchFrom: tag, fetchFromUnchanged: unveraendert } = v;
+  if (unveraendert === false || (!unveraendert && (tag || vorher))) return accountFetchFrom(vorher, tag);
+  if (vorher) return previousFetchFrom(vorher);
+  const frueher = await fintsAbgerufenAb(tx, bankAccountId);
+  if (frueher && frueher !== tag) return { fetchFrom: frueher, fetchFromDerived: true };
+  if (frueher || !tag) return accountFetchFrom(vorher, tag);
+  const [letzter] = await tx
+    .select({ tag: max(schema.bankTransactions.bookingDate) })
+    .from(schema.bankTransactions)
+    .where(eq(schema.bankTransactions.bankAccountId, bankAccountId));
+  const danach = letzter?.tag ? addDays(letzter.tag, 1) : null;
+  return danach && danach < tag ? { fetchFrom: danach, fetchFromDerived: true } : { fetchFrom: tag };
+}
+
 /**
  * Legt die Verbindung mit den gewählten Konten an und ordnet sie über die IBAN zu (fehlende werden angelegt). Derselbe
  * Zugang neu (Bank und Anmeldename, etwa nach einer neuen PIN) behält seine Verbindung samt ID (#1617): Sie bekommt PIN,
@@ -191,25 +239,25 @@ async function speichern(v: Verbindung, { fremdwaehrung, ohneIban }: ReturnType<
   const bankName = (info.bpd?.bankName || `Bank ${v.zugang.blz}`).slice(0, 100);
   const neu: string[] = [];
   const { id, accounts, beenden, abgewaehlt } = await withActor(v.actor, async (tx) => {
+    await verbindungenSperren(tx);
     const alle = await tx.select().from(schema.fintsConnections);
+    const bisher = alle.find((o) => o.bankCode === v.zugang.blz && o.login === v.zugang.benutzer);
     const accounts: BankConnectionAccount[] = [];
     for (const konto of gewaehlt) {
       const iban = ibanVon(konto);
       const [bekannt] = await tx.select({ id: schema.bankAccounts.id }).from(schema.bankAccounts).where(eq(schema.bankAccounts.iban, iban));
       const bankAccount = await accountForIban(tx, iban, `${bankName}${konto.product ? ` ${konto.product}` : ""} …${iban.slice(-4)}`.slice(0, 100));
       if (!bekannt) neu.push(bankAccount.name);
-      const vorher = alle.flatMap((o) => o.accounts).find((a) => a.bankAccountId === bankAccount.id);
-      const abgerufenAb = vorher || v.fetchFrom ? null : await fintsAbgerufenAb(tx, bankAccount.id);
+      const vorher = bisherigesKonto(alle, bisher, bankAccount.id);
       accounts.push({
         uid: iban,
         iban,
         name: bankAccount.name,
         bankAccountId: bankAccount.id,
         syncedTo: vorher?.syncedTo ?? null,
-        ...accountFetchFrom(vorher, v.fetchFrom ?? abgerufenAb),
+        ...(await kontoAbrufTag(tx, v, bankAccount.id, vorher)),
       });
     }
-    const bisher = alle.find((o) => o.bankCode === v.zugang.blz && o.login === v.zugang.benutzer);
     const weg = (bisher?.accounts ?? []).map((a) => a.bankAccountId).filter((bid) => !accounts.some((a) => a.bankAccountId === bid));
     const abgewaehlt =
       weg.length === 0
@@ -238,23 +286,34 @@ async function speichern(v: Verbindung, { fremdwaehrung, ohneIban }: ReturnType<
           .insert(schema.fintsConnections)
           .values({ ...werte, bankCode: v.zugang.blz, login: v.zugang.benutzer })
           .returning(zeile);
+    // Schon hier: Der Abruf danach kann an einer TAN hängen bleiben
+    await verwaisteVormerkungenLoeschen(tx);
+    await uebernommeneVormerkungenLoeschen(tx, accounts, bisher?.accounts ?? []);
     return { id: row!.id, accounts, beenden, abgewaehlt: abgewaehlt.map((a) => a.name) };
   });
-  await zustimmungenBeenden(beenden);
-  return kontenAbrufen({
-    actor: v.actor,
-    id,
-    client: v.client,
-    pin: v.zugang.pin,
-    today: v.today,
-    interaktiv: true,
-    bankName,
-    accounts,
-    einleitung: `${bankName} verbunden`,
-    hinweise: hinweiseZuKonten(neu, abgewaehlt, ohneIban, fremdwaehrung),
-    ausloeser: "hand",
-    gestartetAm: new Date(),
-    bezug: [],
+  // Ein Abruf, der noch auf eine Freigabe wartet, gilt dem alten Zugang; er sperrte „Jetzt abrufen“ sonst bis zu zehn Minuten
+  vorgaengeBeenden(id);
+  // Auch neben einem Abruf mit dem alten Zugang: An dessen Sperre soll „Zugang ändern“ nicht scheitern
+  return alsAbruf(id, async () => {
+    // Darin: Der tägliche Abruf nähme die neue Verbindung sonst schon, während Enable Banking antwortet
+    await zustimmungenBeenden(beenden);
+    return kontenAbrufen({
+      actor: v.actor,
+      id,
+      client: v.client,
+      pin: v.zugang.pin,
+      kundensystem: info.systemId,
+      today: v.today,
+      interaktiv: true,
+      bankName,
+      accounts,
+      einleitung: `${bankName} verbunden`,
+      hinweise: hinweiseZuKonten(neu, abgewaehlt, ohneIban, fremdwaehrung),
+      ausloeser: "hand",
+      gestartetAm: new Date(),
+      bezug: [],
+      konten: await abzurufendeKonten(accounts),
+    });
   });
 }
 
@@ -281,9 +340,15 @@ export async function listFintsConnections() {
     .from(schema.bankAccounts);
   const names = new Map(known.map((a) => [a.id, a.name]));
   const excluded = new Set(known.filter((a) => a.excludedAt).map((a) => a.id));
+  const ohneAbruf = await kontenOhneAbruf();
   return rows.map((r) => ({
     ...r,
-    accounts: r.accounts.map((a) => ({ ...a, name: names.get(a.bankAccountId) ?? a.name, excluded: excluded.has(a.bankAccountId) })),
+    accounts: r.accounts.map((a) => ({
+      ...a,
+      name: names.get(a.bankAccountId) ?? a.name,
+      excluded: excluded.has(a.bankAccountId),
+      ohneAbruf: ohneAbruf.has(a.bankAccountId),
+    })),
     lastSyncAt: r.lastSyncAt?.toISOString() ?? null,
     createdAt: r.createdAt.toISOString(),
   }));
@@ -291,8 +356,11 @@ export async function listFintsConnections() {
 
 /** Trennt eine FinTS-Verbindung: PIN und Bankdaten werden gelöscht, die Umsätze bleiben */
 export async function removeFintsConnection(actor: string, id: string): Promise<void> {
-  const [row] = await withActor(actor, (tx) =>
-    tx.delete(schema.fintsConnections).where(eq(schema.fintsConnections.id, id)).returning({ id: schema.fintsConnections.id }),
-  );
-  if (!row) throw new BankError("Verbindung nicht gefunden.");
+  await withActor(actor, async (tx) => {
+    const [row] = await tx.delete(schema.fintsConnections).where(eq(schema.fintsConnections.id, id)).returning({ id: schema.fintsConnections.id });
+    if (!row) throw new BankError("Verbindung nicht gefunden.");
+    await verwaisteVormerkungenLoeschen(tx);
+  });
+  // Ein Abruf, der noch auf die TAN wartet, hielte die PIN sonst weiter im Speicher und ließe sich noch zu Ende führen
+  vorgaengeBeenden(id.toLowerCase());
 }

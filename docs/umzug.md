@@ -1,13 +1,15 @@
 ---
-title: "Umzug nach Haben: Bestand übernehmen und alte Buchhaltung kündigen"
+title: "Umzug nach Haben: Bestand übernehmen"
 description: >-
-  Ablauf für jeden Umzug nach Haben: Stichtag und offene Posten, Exporte und DATEV-Stapel ablegen,
-  Abgleich je Jahr, unveränderliches Archiv und Checkliste vor der Kündigung.
+  Ablauf für jeden Umzug nach Haben: welche Programme gehen, die Schritte des Imports und die Checkliste,
+  bevor du die alte Buchhaltung kündigst.
 ---
 
 # Umzug nach Haben
 
-Haben übernimmt deinen Bestand aus der bisherigen Buchhaltung, damit du das Abo kündigen kannst; der Abgleich je Jahr zeigt vorher, ob alles da ist. Der Umzug läuft unter **Einstellungen › Import**: Wähle unter **Bisherige Buchhaltung** dein Programm und klicke **Import starten**. Die Schritte stehen auf einer eigenen Seite; **Einstellungen › Import** über dem Titel führt zurück.
+Haben übernimmt deinen Bestand aus der bisherigen Buchhaltung, damit du das Abo kündigen kannst; der Abgleich je Jahr zeigt vorher, ob alles da ist.
+
+Der Umzug läuft unter **Einstellungen › Import**: Wähle unter **Bisherige Buchhaltung** dein Programm und klicke **Import starten**. Die Schritte stehen auf einer eigenen Seite; **Einstellungen › Import** über dem Titel führt zurück.
 
 | Bisherige Buchhaltung | Weg | Seite |
 | --- | --- | --- |
@@ -25,11 +27,13 @@ Haben übernimmt deinen Bestand aus der bisherigen Buchhaltung, damit du das Abo
 
 ## Worum es geht
 
-Nach der Kündigung kommst du nicht mehr an Rechnungen, Belege und Buchungen in der alten Buchhaltung. Das Finanzamt kann aber noch Jahre später danach fragen ([§ 147 AO](https://www.gesetze-im-internet.de/ao_1977/__147.html)). Haben holt deshalb alles, was die Schnittstelle oder der Export hergibt, legt die Exporte unverändert daneben und zeigt je Geschäftsjahr, ob etwas fehlt. Was einmal im Archiv ist, lässt sich nicht mehr ändern oder löschen.
+Nach der Kündigung kommst du nicht mehr an Rechnungen, Belege und Buchungen in der alten Buchhaltung. Das Finanzamt kann aber noch Jahre später danach fragen ([§ 147 AO](https://www.gesetze-im-internet.de/ao_1977/__147.html)).
+
+Haben holt deshalb alles, was die Schnittstelle oder der Export hergibt, legt die Exporte unverändert daneben und zeigt je Geschäftsjahr, ob etwas fehlt. Was einmal im Archiv ist, lässt sich nicht mehr ändern oder löschen.
 
 Bei Belegen, Auftragsdokumenten und DATEV-Buchungen stehen die Filter und das gewählte Jahr in der Adresse. Ohne Jahreswahl öffnet Haben das jüngste Archivjahr. Gibt es keine Treffer, öffnet **Filter zurücksetzen** die ungefilterte Liste desselben Jahres.
 
-Der Altbestand bleibt von deiner laufenden Buchhaltung getrennt: Er fließt nicht in Bankabgleich, Voranmeldung und Auswertungen von Haben ein. Die einzige Ausnahme sind offene Posten, die du in [Schritt 3](#schritt-3-offene-posten-übernehmen) ausdrücklich übernimmst.
+Der Altbestand bleibt von deiner laufenden Buchhaltung getrennt: Er fließt nicht in Bankabgleich, Voranmeldung und Auswertungen von Haben ein. Die einzige Ausnahme sind offene Posten, die du in [Schritt 3](umzug-offene-posten.md#schritt-3-offene-posten-übernehmen) ausdrücklich übernimmst.
 
 > [!WARNING]
 > Kündige erst, wenn der Abgleich für jedes Jahr aufgeht. Wie weit der Abruf je Programm gegen echte Konten geprüft ist, steht auf der Seite des Programms.
@@ -37,29 +41,11 @@ Der Altbestand bleibt von deiner laufenden Buchhaltung getrennt: Er fließt nich
 > [!NOTE]
 > Stimme den Umzug mit deiner Steuerberatung ab, besonders die Saldenvorträge zum Jahreswechsel und die Frage, welche Unterlagen du in welcher Form aufbewahren musst.
 
-## Wann umziehen: am besten zum Jahreswechsel
-
-Am einfachsten ist der Wechsel zum **1. Januar**. Das Jahr davor schließt du im alten Programm ab (EÜR und Voranmeldungen kommen dann vollständig aus einem System), und in Haben beginnt das neue Jahr ohne Altlasten:
-
-- **Bank:** Ein neu verbundenes Konto ruft Haben ab dem 1. Januar des laufenden Jahres ab ([Bank](bank.md#welche-umsätze-abgerufen-werden)). Verbindest du im Januar, beginnen die Umsätze genau am Jahresanfang, ohne Überschneidung mit dem alten Programm.
-- **Offene Posten** übernimmst du zum 31. Dezember (Schritt 3), **Anlagen** mit dem Restbuchwert zum 1. Januar ([Anlagen](anlagen.md#übernahme-aus-lexoffice), [CSV-Import](csv-import.md#anlagen)).
-- **Das alte Programm** brauchst du danach nur noch für den Abschluss des alten Jahres.
-
-Ein Wechsel **unter dem Jahr** geht auch, ist aber aufwendiger: Die Monate vor dem Wechsel stehen im alten Programm, die danach in Haben, und für die EÜR musst du beides zusammenführen. Beim Verbinden der Bank trägst du unter **Umsätze abrufen ab** den ersten Tag in Haben ein ([Bank](bank.md#automatischer-abruf)); Umsätze ab diesem Tag, die der Abruf nicht mehr liefert, importierst du als Datei ([Datei und Abruf mischen](bank.md#datei-und-abruf-mischen)).
-
-Umsätze bis zum [Stichtag](#stichtag) gehören nicht in den Bankabgleich, weder per Abruf noch als Datei: Sie sind im alten Programm gebucht, und jede Zuordnung buchte sie in Haben noch einmal. Verbinde die Bank deshalb erst nach dem Stichtag, denn ein Abruf kann nicht in der Zukunft beginnen. Die Kontoauszüge bis zum Stichtag legst du als PDF in [Schritt 4](#schritt-4-exporte-ablegen) ab.
-
-> [!CAUTION]
-> Willst du Haben vorher ausprobieren, nimm dafür eine eigene Instanz und starte die echte Buchhaltung zum Jahreswechsel neu: Importierte Bankumsätze und Buchungen lassen sich nicht löschen.
-
-## Voraussetzungen
-
-- Firmendaten, Kontenrahmen und Versteuerungsart (Ist oder Soll) sind in Haben eingerichtet, wie im alten Programm ([Einrichtung](einrichtung.md)). Die Versteuerungsart bestimmt, wie offene Posten gebucht und wie die Umsatzsteuer im Abgleich gerechnet wird.
-- Für einen Abruf über eine API braucht der Server HTTPS-Zugriff auf den Anbieter; welche Adresse, steht auf der Seite des Programms.
-
 ## Die Schritte
 
-Die Seite nach **Import starten** führt Schritt für Schritt: Oben stehen alle Schritte, darunter der aktuelle, mit **Zurück** und **Weiter** gehst du durch; ein Klick auf einen Schritt oben springt direkt dorthin. Der Schritt steht in der Adresse: Neu laden bleibt dort, Zurück im Browser geht zum vorigen Schritt. Bei einem Weg ohne API fallen Schritt 1 und 2 weg oder werden zum Hochladen des Exports.
+Die Seite nach **Import starten** führt Schritt für Schritt: Oben stehen alle Schritte, darunter der aktuelle, mit **Zurück** und **Weiter** gehst du durch; ein Klick auf einen Schritt oben springt direkt dorthin.
+
+Der Schritt steht in der Adresse: Neu laden bleibt dort, Zurück im Browser geht zum vorigen Schritt. Bei einem Weg ohne API fallen Schritt 1 und 2 weg oder werden zum Hochladen des Exports.
 
 1. **Verbindung:** Zugang zum alten Programm eintragen.
 2. **Abruf:** Kontakte, Rechnungen und Belege holen.
@@ -67,52 +53,43 @@ Die Seite nach **Import starten** führt Schritt für Schritt: Oben stehen alle 
 4. **Exporte ablegen:** DATEV-Stapel, Export für die Betriebsprüfung, ELSTER-Protokolle, Kontoauszüge.
 5. **Abgleich je Jahr** prüfen.
 
-Bei sevDesk steht nach den offenen Posten noch ein Schritt für die [Anlagen](sevdesk.md#schritt-4-anlagen-übernehmen); Exporte und Abgleich sind dort Schritt 5 und 6.
+Bei sevDesk steht nach den offenen Posten noch ein Schritt für die [Anlagen](sevdesk-anlagen.md#schritt-4-anlagen-übernehmen); Exporte und Abgleich sind dort Schritt 5 und 6.
 
-## Schritt 1: Verbindung
+## Wobei brauchst du Hilfe?
 
-Trag den Zugang ein (API-Schlüssel, Token oder Login, je nach Programm) und klicke **Prüfen und speichern**. Haben fragt damit einmal beim Anbieter an; klappt das, stimmen die Angaben. Der Zugang wird verschlüsselt gespeichert und steht weder im Änderungsprotokoll noch im Jahresexport.
+<div class="grid cards" markdown>
 
-Haben liest nur und ändert im alten Programm nichts; die einzige Ausnahme ist der Auftrag für den DATEV-Export bei sevDesk, [über die API](sevdesk.md#schritt-3-5-und-6) oder [per Skript](sevdesk.md#sicherung-aus-der-web-oberfläche). Entferne den Zugang nach dem Umzug in Haben. Das löscht ihn nur in Haben; widerrufe ihn auch beim Anbieter.
+- :material-map-outline: **[Umzug planen](umzug-planen.md)**
 
-## Schritt 2: Abruf
+    Zeitpunkt, Bank, Voraussetzungen.
 
-**Alles abrufen** startet den Abruf im Hintergrund; du kannst die Seite verlassen, der Fortschritt aktualisiert sich. Es läuft immer nur ein Abruf, gleich aus welcher Quelle. Der Abruf hält die Grenzen der API ein und dauert bei einigen hundert Belegen eine Weile.
+- :material-rocket-launch-outline: **[Verbinden und abrufen](umzug-abruf.md)**
 
-- **Kontakte:** Gibt es in Haben schon einen Kontakt mit demselben Namen (Groß- und Kleinschreibung egal), der nicht aus derselben Quelle stammt, verknüpft Haben ihn, statt einen zweiten anzulegen; er behält seine Angaben. Der Fortschritt zählt das unter „verknüpft“.
-- **Belege:** Beträge rechnet Haben in Cent um; maßgeblich sind Brutto und Steuer des Belegs, Netto ergibt sich daraus. Entwürfe bleiben draußen.
-- **Fortsetzen:** Ein neuer Abruf überspringt alles, was schon im Archiv liegt, und holt fehlende Belege und Dateien nach. Bei sevDesk trägt er auch den [Zahlungsstand](sevdesk.md#zahlungen) nach.
+    Schritt 1 und 2, fehlende Dateien, Zeiten.
 
-Der Schritt ist erledigt, wenn ein Lauf fertig und die Liste der fehlgeschlagenen Belege leer ist.
+- :material-receipt-text-outline: **[Offene Posten](umzug-offene-posten.md)**
 
-### Wenn etwas schiefgeht
+    Schritt 3: Stichtag und Übernehmen.
 
-| Was du siehst | Was du tust |
-| --- | --- |
-| Lauf mit Fehlermeldung abgebrochen: Zugang ungültig oder Berechtigung fehlt | Zugang und Tarif beim Anbieter prüfen, neu eintragen, **Erneut abrufen** |
-| Lauf abgebrochen, etwa nach einem Neustart des Servers oder mit **Abbrechen** | **Erneut abrufen** setzt dort fort |
-| Belege in der Liste der fehlgeschlagenen Belege | **Erneut abrufen**; bleibt einer, die Meldung lesen und im alten Programm prüfen |
-| Beleg ohne Datei oder mit fehlendem Anhang | **Erneut abrufen**; sonst den [Dateistand](#dateistand) klären. Bis dahin lässt er sich als offener Posten nicht übernehmen |
+- :material-book-edit-outline: **[Wie gebucht wird](umzug-buchung.md)**
 
-## Schritt 3: Offene Posten übernehmen
+    Saldenvortrag und Vorsteuer.
 
-Rechnungen, die deine Kunden noch nicht bezahlt haben, und Eingangsrechnungen, die du noch zahlen musst, sollen nach dem Umzug in Haben bezahlt werden. Dieser Schritt listet sie auf, sobald Belege da sind. Mit **Übernehmen** (oder **Alle … übernehmen**) holst du sie herüber:
+- :material-file-document-edit-outline: **[Exporte ablegen](umzug-exporte.md)**
 
-- Eine offene **Ausgangsrechnung** wird eine festgeschriebene Rechnung in Haben, mit dem Original-PDF und der Nummer aus dem alten Programm; ohne Nummer bekommt sie `LX-` (Lexoffice), `SD-` (sevDesk) oder `FB-` (FastBill) plus die Kennung von dort. Je Steuersatz entsteht eine Position.
-- Ein offener **Ausgabebeleg** wird ein gebuchter Beleg mit Zahlung „Bank“, mit Datei, Lieferant, Nummer, Datum, Fälligkeit und Beträgen je Steuersatz. Die Kategorie leitet Haben aus dem alten Programm ab, je Position eine, soweit es sie liefert; sie zählt nur für die Aufteilung in der EÜR.
-- Die offene **Zahllast einer Voranmeldung** wird kein Beleg, denn sie ist keine Betriebsausgabe. Ihre Lastschrift ordnest du im Bankabgleich als **Umsatzsteuer-Voranmeldung (Zahlung oder Erstattung)** zu (SKR03 1780, SKR04 3820); in der EÜR steht sie in der Zeile „An das Finanzamt gezahlte Umsatzsteuer“.
+    Schritt 4: DATEV-Stapel und Archiv.
 
+- :material-shield-check-outline: **[Abgleich je Jahr](umzug-abgleich.md)**
 
-Fehlt der Ausgangsrechnung ein verknüpfter Kontakt, nutzt Haben einen einzelnen aktiven Kontakt gleichen Namens (ohne Rand-Leerzeichen, unabhängig von Groß- und Kleinschreibung) und ergänzt bei Bedarf die Kundenrolle. Bei keinem oder mehreren Treffern oder wenn sich die beiderseits angegebene PLZ oder der Ort unterscheiden, legt Haben den Kontakt aus der Rechnungsadresse neu an.
+    Schritt 5: ist alles da?
 
-> [!CAUTION]
-> **Übernehmen** lässt sich nicht rückgängig machen: Die Rechnung ist danach festgeschrieben, der Beleg gebucht, und der [Stichtag](#stichtag) steht für alle weiteren Posten fest. Eine übernommene Rechnung korrigierst du nur noch mit einer [Stornorechnung](rechnungen-korrigieren.md#storno-und-rechnungskorrektur); einen übernommenen Beleg kannst du gar nicht stornieren, weil er schon im alten Programm gebucht ist, mit Vorsteuerabzug auch angemeldet ([Stornieren](belege.md#stornieren-und-neu-erfassen)). Prüfe vorher Stichtag, Kontakt und Beträge. Bei sevDesk vorher **Erneut abrufen**: Haben trägt dann Zahlungen nach, die dort seit dem letzten Abruf dazugekommen sind ([Zahlungen](sevdesk.md#zahlungen)).
+- :material-code-tags: **[Skripte im Browser](umzug-skripte.md)**
 
-Danach ordnest du die Zahlung wie gewohnt im [Bankabgleich](bank.md) zu. Sie muss in Haben ankommen: Ruft Haben die Bank erst ab einem späteren Tag ab, lädst du den Kontoauszug für die Tage zwischen Stichtag und Abrufbeginn als Datei hoch.
+    Was die Schnittstelle nicht hergibt.
 
-### Stichtag
+- :material-domain: **[GmbH und UG](umzug-gmbh.md)**
 
-Der Stichtag ist der letzte Tag der alten Buchhaltung, beim Wechsel zum Jahresanfang der 31. Dezember. Offen ist, was an diesem Tag offen war, nicht beim Abruf: Eine Rechnung vom Dezember, die im Januar bezahlt wurde, steht in der Liste, mit dem Betrag, der nach dem Stichtag bezahlt wurde. Eine Zahlung am Stichtag selbst gehört noch zur alten Buchhaltung.
+    Abschluss und Eröffnung aus dem Stapel.
 
 | Fall | Stichtag, den Haben vorschlägt |
 | --- | --- |

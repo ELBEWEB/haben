@@ -1,9 +1,19 @@
 import { tabTitel } from "../../../lib/tab-titel.ts";
-import { describeExchangeRate, discountFromColumns, formatExchangeRate, istTabellenkurs, type UnitLabel } from "@haben/core";
+import {
+  arbeitskostenFelder,
+  belegartWorte,
+  describeExchangeRate,
+  discountFromColumns,
+  formatExchangeRate,
+  istTabellenkurs,
+  type UnitLabel,
+} from "@haben/core";
 import { createFileRoute } from "@tanstack/react-router";
 import { InvoiceAttachments } from "../../../components/InvoiceAttachments.tsx";
 import { InvoiceEditor } from "../../../components/InvoiceEditor.tsx";
+import { InvoiceRecharges } from "../../../components/InvoiceRecharges.tsx";
 import { InvoiceServiceEntries } from "../../../components/InvoiceServiceEntries.tsx";
+import { referenzWerte } from "../../../lib/referenzen.ts";
 import { useAction } from "../../../lib/use-action.ts";
 import { getInvoiceDetail } from "../../../server/functions/invoices.ts";
 import type { InvoiceEditorProps } from "../../../components/invoice-editor-types.ts";
@@ -12,7 +22,13 @@ import { FinalInvoice } from "./-rechnung-festgeschrieben.tsx";
 export const Route = createFileRoute("/_app/rechnungen/$id")({
   loader: ({ params }) => getInvoiceDetail({ data: params.id }),
   head: ({ loaderData }) => ({
-    meta: [{ title: tabTitel(loaderData?.invoice.number ? `Rechnung ${loaderData.invoice.number}` : "Rechnungsentwurf") }],
+    meta: [
+      {
+        title: tabTitel(
+          loaderData?.invoice.number ? `${belegartWorte(loaderData.invoice.documentType).wort} ${loaderData.invoice.number}` : "Rechnungsentwurf",
+        ),
+      },
+    ],
   }),
   component: InvoicePage,
 });
@@ -35,9 +51,13 @@ function InvoicePage() {
             id: invoice.id,
             version: data.version,
             issues: data.issues,
+            assistant: data.assistant,
+            abzugVeraltet: data.abzugVeraltet,
             corrects: data.corrects,
             replaces: data.replaces,
             correctionBasis: data.correctionBasis,
+            confirmationFrame: data.confirmationFrame,
+            deliveryNoteRefs: data.deliveryNoteRefs,
           }}
           kind={invoice.kind}
           initial={draftInitial(data, invoice)}
@@ -58,6 +78,7 @@ function InvoicePage() {
           keptDeductions={keptDeductions(data, invoice)}
         />
         <Leistungsnachweis data={data} />
+        <InvoiceRecharges recharges={data.recharges} />
       </>
     );
   }
@@ -65,6 +86,7 @@ function InvoicePage() {
     <>
       <FinalInvoice data={data} />
       <Leistungsnachweis data={data} />
+      <InvoiceRecharges recharges={data.recharges} />
     </>
   );
 }
@@ -73,6 +95,7 @@ function InvoicePage() {
 function draftInitial(data: Detail, invoice: Detail["invoice"]): InvoiceEditorProps["initial"] {
   return {
     contactId: invoice.contactId,
+    gespeicherterKunde: data.contact,
     defaultKost1Id: invoice.defaultKost1Id,
     defaultKost2Id: invoice.defaultKost2Id,
     contactPersonId: invoice.contactPersonId,
@@ -90,9 +113,7 @@ function draftInitial(data: Detail, invoice: Detail["invoice"]): InvoiceEditorPr
     propertyRetention: invoice.propertyRetention,
     groupedNumbering: invoice.groupedNumbering,
     attachmentsInEInvoice: invoice.attachmentsInEInvoice,
-    buyerOrderReference: invoice.buyerOrderReference,
-    sellerOrderReference: invoice.sellerOrderReference,
-    despatchAdviceReference: invoice.despatchAdviceReference,
+    ...referenzWerte(invoice),
     deliveryAddress: invoice.deliveryAddress,
     taxTreatment: invoice.taxTreatment,
     taxDetails: invoice.taxDetails,
@@ -131,14 +152,17 @@ function draftInitial(data: Detail, invoice: Detail["invoice"]): InvoiceEditorPr
         taxRate: line.taxRate as 1900 | 700 | 0,
         kost1Id: line.kost1Id,
         kost2Id: line.kost2Id,
+        ownAccountId: line.ownAccountId,
         discount: discountFromColumns(line.discountPercent, line.discountAmount),
-        arbeitskosten: line.arbeitskosten,
+        ...arbeitskostenFelder(line),
         heading: line.heading,
         textAfter: line.textAfter ?? "",
         subtotalAfter: line.subtotalAfter,
         hidePrice: line.hidePrice,
         // Bezug zur Auftragsbestätigung (#2828): zeigt der Editor nicht, speichert ihn aber wieder mit
         confirmationPosition: line.confirmationPosition,
+        deliveryNoteId: line.deliveryNoteId,
+        kaution: line.kaution ?? false,
       })),
   };
 }

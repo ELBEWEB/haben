@@ -1,4 +1,4 @@
-import { DUNNING_LEVELS, type DunningLevel, formatCurrency, formatEuro } from "@haben/core";
+import { belegartWorte, DUNNING_LEVELS, type DunningLevel, formatCurrency, formatEuro } from "@haben/core";
 import type { IconName } from "../components/Icon.tsx";
 import { type Aktion, BEFEHLE, type Befehl, seiteDerAktion } from "./aktionen.ts";
 import { buildStufe2Sections } from "./befehlspalette-stufe2.ts";
@@ -41,6 +41,8 @@ export type PaletteItem =
       icon: IconName;
       to: "/kontakte/$id" | "/rechnungen/$id" | "/angebote/$id" | "/belege/$id";
       entityId: string;
+      /** Stelle auf der Seite, die der Treffer öffnet */
+      hash?: string;
       amount?: string;
       invoice?: CommandPaletteResult["invoices"]["hits"][number];
       quote?: CommandPaletteResult["quotes"]["hits"][number];
@@ -77,7 +79,7 @@ export interface PaletteSection {
 }
 
 export function buildPageSection(pages: readonly SichtbareSeite[], query: string): PaletteSection | null {
-  const { hits } = searchOptions(pages, query, (p) => [p.label, p.group, p.settingsArea ? (p.keywords ?? "") : p.to], 5);
+  const { hits } = searchOptions(pages, query, (p) => [p.label, p.group, p.keywords ?? p.to], 5);
   if (hits.length === 0) return null;
   return {
     id: "seiten",
@@ -121,7 +123,7 @@ export function buildActionSection(aktionen: readonly Aktion[], query: string): 
   };
 }
 
-const INVOICE_KIND = { rechnung: "Rechnung", storno: "Storno", korrektur: "Korrektur" } as const;
+const CORRECTION_KIND = { storno: "Storno", korrektur: "Korrektur" } as const;
 
 export function buildRemoteSections(remote: CommandPaletteResult, inhaber: boolean): PaletteSection[] {
   const sections: PaletteSection[] = [];
@@ -131,10 +133,14 @@ export function buildRemoteSections(remote: CommandPaletteResult, inhaber: boole
       id: `contact-${c.id}`,
       kind: "contact",
       title: c.name,
-      meta: [c.isCustomer ? "Kunde" : "", c.isSupplier ? "Lieferant" : "", c.kundennummer, c.lieferantennummer, c.ort].filter(Boolean).join(" · "),
+      meta: [c.isCustomer ? "Kunde" : "", c.isSupplier ? "Lieferant" : "", c.kundennummer, c.lieferantennummer, c.ort, c.fundstelle]
+        .filter(Boolean)
+        .join(" · "),
       icon: "contacts",
       to: "/kontakte/$id",
       entityId: c.id,
+      // Steht der Text in einer Notiz, klappt die Seite ihren Abschnitt auf (#2378)
+      ...(c.fundstelle ? { hash: "notizen" } : {}),
     }));
     sections.push({ id: "kontakte", label: "Kontakte", items, to: "/kontakte" });
   }
@@ -143,7 +149,7 @@ export function buildRemoteSections(remote: CommandPaletteResult, inhaber: boole
     const items: PaletteItem[] = remote.invoices.hits.map((inv) => ({
       id: `invoice-${inv.id}`,
       kind: "invoice",
-      title: inv.number ? `${INVOICE_KIND[inv.kind]} ${inv.number}` : "Rechnungsentwurf",
+      title: inv.number ? `${inv.kind === "rechnung" ? belegartWorte(inv.documentType).wort : CORRECTION_KIND[inv.kind]} ${inv.number}` : "Rechnungsentwurf",
       meta: [
         inv.customer,
         formatDate(inv.issueDate),

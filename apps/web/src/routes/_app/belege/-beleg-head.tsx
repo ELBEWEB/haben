@@ -1,3 +1,4 @@
+import { belegartWorte } from "@haben/core";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { type RefObject, useRef } from "react";
 import { ActionBar } from "../../../components/ActionBar.tsx";
@@ -10,6 +11,7 @@ import { type ActionMenuItem, MoreActionsMenu } from "../../../components/MoreAc
 import { ablegenRuecknehmbar, alsVorlageAnlegenMoeglich, istVorlagegrundlage, VORLAGE_NEU_AUSLESEN_TEXT } from "../../../lib/belegliste.ts";
 import { useKuerzelText } from "../../../lib/tastatur.ts";
 import { useBereichAktiv } from "../../../lib/use-bereich.ts";
+import { freeCost } from "../../../lib/weiterberechnung.ts";
 import { BUCHEN_KUERZEL } from "../../../lib/tastenkuerzel.ts";
 import type { BelegFormApi } from "./-beleg-aktionen.tsx";
 import type { Detail } from "./-beleg-vorschau.tsx";
@@ -21,6 +23,8 @@ export type BelegHeadState = {
   busy: boolean;
   api: RefObject<BelegFormApi | null>;
   duplizieren: ReturnType<typeof useBelegDuplizieren>;
+  /** Öffnet das Formular „An Kunden weiterberechnen“ (#1519); null ohne den Bereich „Rechnungen schreiben“ */
+  weiterberechnen: (() => void) | null;
 };
 
 /**
@@ -124,7 +128,7 @@ export function BelegActionBar({ data, headState, preview }: { data: Detail; hea
   );
 }
 
-/** `⋯` mit allem Seltenen: Anlage, Original, Duplizieren, neu Auslesen und Löschen */
+/** `⋯` mit allem Seltenen: Anlage, Weiterberechnen, Original, Duplizieren, neu Auslesen und Löschen */
 function BelegMenu({ data, headState }: { data: Detail; headState: BelegHeadState }) {
   const navigate = useNavigate();
   const dauerbelege = useBereichAktiv("/dauerbelege");
@@ -163,7 +167,14 @@ export function belegMenuItems(
       label: anlagen.length > 1 ? `Zur Anlage „${name}“` : "Zur Anlage",
       onSelect: () => zurAnlage(id),
     })),
-    ...(rechnung ? [{ key: "rechnung", label: "Zur Rechnung", onSelect: () => zurRechnung(rechnung) }] : []),
+    ...(rechnung ? [{ key: "rechnung", label: `Zur ${belegartWorte(data.rechnungDocumentType).wort}`, onSelect: () => zurRechnung(rechnung) }] : []),
+    // Gebuchter Beleg, dessen Aufwand noch nicht ganz aufgeteilt ist (#1519)
+    ...(headState.inhaber &&
+    headState.weiterberechnen &&
+    data.weiterberechnung?.cost &&
+    freeCost(data.weiterberechnung.cost, data.weiterberechnung.recharges) > 0
+      ? [{ key: "weiterberechnen", label: "An Kunden weiterberechnen", onSelect: headState.weiterberechnen }]
+      : []),
     {
       key: "original",
       label: "Original herunterladen",
@@ -178,7 +189,12 @@ export function belegMenuItems(
       ? [{ key: "vorlage", label: "Als Vorlage anlegen", disabled: gesperrt, onSelect: () => zurVorlage(doc.id) }]
       : []),
     // Erhaltene Gutschrift (#2584): Der Kunde hat sie ausgestellt; die Datei wird als Ausgangsrechnung übernommen
-    ...(headState.inhaber && data.gutschrift && original && !doc.abgelegtAm && !data.inVorlage && doc.mimeType === "application/pdf"
+    ...(headState.inhaber &&
+    data.gutschrift &&
+    original &&
+    !doc.abgelegtAm &&
+    !data.inVorlage &&
+    (doc.mimeType === "application/pdf" || doc.mimeType === "application/xml")
       ? [
           {
             key: "gutschrift",

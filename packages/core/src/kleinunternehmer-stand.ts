@@ -1,4 +1,5 @@
 import { leistungsdatum, type Leistungsangabe } from "./leistungsdatum.ts";
+import { teilleistungsenden } from "./steuer13b-teilleistungen.ts";
 
 /*
  * Kleinunternehmer (§ 19 UStG) an einem Tag, aus den gespeicherten Wechseln. Als Daten, damit Server
@@ -63,9 +64,31 @@ function mitAenderung(abschnitte: KleinunternehmerAbschnitt[], { date, value, ab
   return ab(berichtigt, date, value);
 }
 
+/** Ob der Status in einem Zeitraum durchgehend, zeitweise oder gar nicht gilt */
+export type KleinunternehmerImZeitraum = "ganz" | "teils" | "nein";
+
+/** Eingeschaltet gilt der Status ab dem 1. Januar, auch wenn er später gespeichert ist (kleinunternehmerFuerLeistungstag) */
+export function kleinunternehmerImZeitraum(stand: KleinunternehmerStand, { von, bis }: { von: string; bis: string }): KleinunternehmerImZeitraum {
+  const abschnitte = kleinunternehmerVerlauf(stand).reduce<KleinunternehmerAbschnitt[]>(
+    (davor, a) => ab(davor, a.von && a.value ? `${a.von.slice(0, 4)}-01-01` : a.von, a.value),
+    [],
+  );
+  if (abschnitte.some((a) => a.von !== null && a.von > von && a.von <= bis)) return "teils";
+  return standIn(abschnitte, von).value ? "ganz" : "nein";
+}
+
 /** Status am Ende des Tages */
 export function kleinunternehmerAm(stand: KleinunternehmerStand, date: string): boolean {
   return standIn(kleinunternehmerVerlauf(stand), date).value;
+}
+
+/**
+ * Ist `year` das Jahr des Wechsels vom Kleinunternehmer zur Regelbesteuerung (#4093)? Es zählt der Tag des Wechsels, nicht der
+ * Stand am Ende des Vorjahres: Wer erst im Januar Kleinunternehmer wird, kann die Grenze im selben Jahr überschreiten.
+ */
+export function wechseltZurRegelbesteuerung(stand: KleinunternehmerStand, year: number): boolean {
+  const gewechselt = kleinunternehmerVerlauf(stand).some((a) => !a.value && a.von !== null && Number(a.von.slice(0, 4)) === year);
+  return gewechselt && !kleinunternehmerAm(stand, `${year}-12-31`);
 }
 
 /**
@@ -105,10 +128,31 @@ export function kleinunternehmerBeiLeistung(stand: KleinunternehmerStand, leistu
  * Leistung ausgeführt wurde, nicht der Eingang der Rechnung (Abschn. 15.1 Abs. 5 Satz 2 und 6, Abs. 6 Satz 1 UStAE), also
  * `leistungsdatum`, ohne Angabe das Belegdatum. Eine Leistung über einen Zeitraum ist mit seinem Ende ausgeführt, auch wenn er
  * über einen Wechsel reicht (Abschn. 13.1 Abs. 3 Satz 2 UStAE), wie bei Rechnungen (#2014); vereinbarte Teilleistungen
- * (Abschn. 15.2 Abs. 2 Satz 11 UStAE) kennt Haben nicht.
+ * (Abschn. 15.2 Abs. 2 Satz 11 UStAE) kennt Haben nur bei § 13b (teilleistungenUeberWechsel). Eingeschaltet gilt der Status ab dem 1. Januar
+ * (kleinunternehmerImZeitraum): Auch eine Leistung zwischen Neujahr und dem Tag des Speicherns ist ohne Abzug.
  */
 export function kleinunternehmerBeimBezug(stand: KleinunternehmerStand, leistung: Leistungsangabe): boolean {
-  return kleinunternehmerAm(stand, leistungsdatum(leistung));
+  const tag = leistungsdatum(leistung);
+  return kleinunternehmerImZeitraum(stand, { von: tag, bis: tag }) === "ganz";
+}
+
+/**
+ * Die Firma, wie sie beim Bezug der Leistung eines Belegs besteuert war (kleinunternehmerBeimBezug), für Vorsteuerabzug und
+ * Prüfung am Server wie im Formular; ohne jedes Datum wie heute. Nur dafür: post() vergleicht die Firma mit den Firmendaten.
+ */
+export function firmaBeimBezug<F extends { kleinunternehmer: boolean }>(
+  firma: F,
+  stand: KleinunternehmerStand,
+  beleg: { documentDate: string | null; serviceFrom: string | null; serviceTo: string | null },
+): F {
+  const leistung = { belegdatum: beleg.documentDate || "", leistungVon: beleg.serviceFrom || null, leistungBis: beleg.serviceTo || null };
+  return leistungsdatum(leistung) ? { ...firma, kleinunternehmer: kleinunternehmerBeimBezug(stand, leistung) } : firma;
+}
+
+/** Enden Teilleistungen je Monat (Abschn. 15.2 Abs. 2 Satz 11 UStAE) vor und nach einem Wechsel? Ein Beleg hat dafür nur einen Stand. */
+export function teilleistungenUeberWechsel(stand: KleinunternehmerStand, von: string | null, bis: string | null): boolean {
+  if (!von || !bis) return false;
+  return new Set(teilleistungsenden(von, bis).map((ende) => kleinunternehmerBeimBezug(stand, { belegdatum: ende }))).size > 1;
 }
 
 /**

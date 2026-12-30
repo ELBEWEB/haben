@@ -1,25 +1,43 @@
 import { notFound } from "@tanstack/react-router";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { contactsLastUsed, editorArticles, listContacts, listMarkenprofile, listTextBlocks, listUnits, loadCompany } from "../modules/stammdaten/index.ts";
+import {
+  contactPersonOptions,
+  contactsLastUsed,
+  editorArticles,
+  getContact,
+  listContacts,
+  listTextBlocks,
+  listUnits,
+  loadCompany,
+  markenprofileFuerEditor,
+} from "../modules/stammdaten/index.ts";
+import { kontaktReferenzen } from "../../lib/referenzen.ts";
 import { authMiddleware } from "../middleware.ts";
 import {
   createRecurring,
   deleteRecurring,
   getRecurring,
   listRecurring,
+  listRecurringAttachments,
   recurringInputSchema,
+  recurringKuendigungAbhaken,
+  recurringKuendigungOeffnen,
+  recurringPreview,
+  recurringPreviewSchema,
   runDueRecurring,
   updateRecurring,
+  quoteTemplate,
 } from "../modules/rechnungen/index.ts";
 import { fastbillRecurringOrigin, mocoRecurringOrigin, sevdeskRecurringOrigin } from "../modules/archiv/index.ts";
 import { kleinunternehmerStand } from "../modules/auswertungen/index.ts";
 import { kostenstellenZurWahl } from "../modules/kostenstellen/index.ts";
 import { today } from "../today.ts";
+import { kuendigungAbhakenSchema } from "../../lib/vertragslaufzeit-eingabe.ts";
 import { detailId } from "./schemas.ts";
 
 async function formContext() {
-  const [company, textBlocks, units, contacts, lastUsed, kostenstellen, articles, markenprofile] = await Promise.all([
+  const [company, textBlocks, units, contacts, lastUsed, kostenstellen, articles, markenprofile, contactPersons] = await Promise.all([
     loadCompany(),
     listTextBlocks(),
     listUnits(),
@@ -27,14 +45,17 @@ async function formContext() {
     contactsLastUsed("kunde"),
     kostenstellenZurWahl(),
     editorArticles(),
-    listMarkenprofile(),
+    markenprofileFuerEditor(),
+    contactPersonOptions(),
   ]);
   return {
     /** Katalog wie im Rechnungseditor, mit den Rabatten je Kunde (#3826) */
     articles,
     kostenstellen,
     /** Markenprofile (#245); die Auswahl erst ab dem zweiten */
-    markenprofile: markenprofile.map(({ id, name, isDefault, bankverbindungId }) => ({ id, name, isDefault, bankverbindungId })),
+    markenprofile: markenprofile.map(({ design: _design, logo: _logo, background: _background, ...profil }) => profil),
+    /** Ansprechpartner aller Kunden (#3465); das Formular filtert nach dem gewählten */
+    contactPersons,
     textBlocks: textBlocks.map(({ id, name, kind, text, contactId }) => ({ id, name, kind, text, contactId })),
     /** Eigene Einheiten (#748), ohne archivierte */
     units: units.filter((unit) => !unit.archivedAt).map((unit) => unit.label),
@@ -42,6 +63,10 @@ async function formContext() {
       id: c.id,
       name: c.name,
       ort: c.ort,
+      /** Land und Sondergebiet für die Frage nach Privatkunden im EU-Ausland (#3656) */
+      land: c.land,
+      plz: c.plz,
+      vatTerritory: c.vatTerritory,
       defaultFormat: c.defaultFormat,
       leitwegId: c.leitwegId,
       nummer: c.kundennummer,
@@ -51,6 +76,10 @@ async function formContext() {
       taxTreatment: c.taxTreatment,
       taxExemption: c.taxExemption,
       paymentTermDays: c.paymentTermDays,
+      /** Vorgaben für Bestellung und Vertrag (#688) */
+      ...kontaktReferenzen(c),
+      /** Sein Markenprofil (#245) und damit die Kostenstelle, wenn die Vorlage keins wählt */
+      letterheadProfileId: c.letterheadProfileId,
       /** Sprache der erzeugten Rechnungen, für die Texte der Artikel */
       language: c.language,
       lastUsed: lastUsed.get(c.id) ?? null,
@@ -74,14 +103,24 @@ export const getRecurringDetail = createServerFn({ method: "GET" })
   .handler(async ({ data }) => {
     const result = await getRecurring(data);
     if (!result) throw notFound();
+    const { contactId } = result.recurring;
     return {
       ...result,
+      /** Auch archiviert, dann fehlt er in contacts */
+      gespeicherterKunde: { id: contactId, ...kontaktReferenzen((await getContact(contactId))?.contact) },
+      attachments: (await listRecurringAttachments(data)).map(({ id, filename, size, nextOnly }) => ({ id, filename, size, nextOnly })),
       sevdesk: await sevdeskRecurringOrigin(result.recurring.id),
       fastbill: await fastbillRecurringOrigin(result.recurring.id),
       moco: await mocoRecurringOrigin(result.recurring.id),
       ...(await formContext()),
     };
   });
+
+/** Vorbelegung der neuen Vorlage aus den laufenden Positionen eines Angebots (#4218) */
+export const getQuoteTemplate = createServerFn({ method: "GET" })
+  .middleware([authMiddleware])
+  .validator(z.uuid())
+  .handler(({ data }) => quoteTemplate(data));
 
 export const saveRecurring = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
@@ -98,6 +137,29 @@ export const removeRecurring = createServerFn({ method: "POST" })
     await deleteRecurring(context.user.id, data);
     return { ok: true };
   });
+
+/** Kündigung zum angezeigten Vertragsende abhaken, auf Wunsch mit „Letzte Rechnung bis“ (#4050) */
+export const checkOffRecurringKuendigung = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(kuendigungAbhakenSchema)
+  .handler(async ({ data, context }) => {
+    await recurringKuendigungAbhaken(context.user.id, data, today());
+    return { ok: true };
+  });
+
+export const reopenRecurringKuendigung = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(z.uuid())
+  .handler(async ({ data, context }) => {
+    await recurringKuendigungOeffnen(context.user.id, data);
+    return { ok: true };
+  });
+
+/** Blatt der nächsten Rechnung aus dem Stand des Formulars (#3829); gespeichert wird nichts */
+export const renderRecurringPreview = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(recurringPreviewSchema)
+  .handler(({ data }) => recurringPreview(data, today()));
 
 /** Fällige Termine sofort ausführen, statt auf den stündlichen Lauf zu warten */
 export const runRecurringNow = createServerFn({ method: "POST" })

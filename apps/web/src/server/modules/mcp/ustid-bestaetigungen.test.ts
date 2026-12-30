@@ -128,6 +128,24 @@ describe.skipIf(!testDatabaseUrl)("MCP-Werkzeug ustid_bestaetigungen (Postgres)"
     expect(inland.kontakte[0]!.nummern).toEqual([{ ustId: "DE123456789", aktuell: true, hinweis: expect.stringContaining("anderen EU-Mitgliedstaats") }]);
   });
 
+  it("sucht nur nach Name und Nummer, nicht in den Notizen der Kontakte (#2378)", async () => {
+    await sql`insert into contact_notes (contact_id, text, created_by) values (${ids.seine!}, 'Kennt Donaublick von der Messe', ${actor})`;
+    const ergebnis = JSON.stringify(await run({ kontakt: "Donaublick" }));
+    await sql`delete from contact_notes where contact_id = ${ids.seine!}`;
+    expect(ergebnis).toContain("Donaublick GmbH");
+    expect(ergebnis).not.toContain("Seine SARL");
+  });
+
+  it("findet keinen Kontakt über Angaben, die das Werkzeug nicht nennt, einen archivierten aber über den Namen", async () => {
+    const [kontakt] = await sql`insert into contacts (name, email, telefon, plz, ort, iban, land, archived_at)
+      values ('Altkunde AG', 'leitung@altkunde.example', '+43 1 5550123', '8010', 'Graz', 'AT611904300234573201', 'AT', now()) returning id`;
+    await sql`insert into contact_persons (contact_id, name, email, created_by) values (${kontakt!.id}, 'Mira Beispiel', 'mira@person.example', ${actor})`;
+    for (const suche of ["leitung@", "5550123", "8010", "Graz", "3201", "Mira", "person.example"]) {
+      expect(await run({ kontakt: suche }), suche).toEqual({ anzahl: 0, kontakte: [] });
+    }
+    expect(await run({ kontakt: "Altkunde" })).toMatchObject({ anzahl: 1, kontakte: [{ name: "Altkunde AG", archiviert: true }] });
+  });
+
   it("liefert zu einer Nummer die letzte Antwort, gleich an welchem Kontakt", async () => {
     expect(await run({ ustid: "fr 12345678901" })).toMatchObject({
       ustId: "FR12345678901",
@@ -139,6 +157,21 @@ describe.skipIf(!testDatabaseUrl)("MCP-Werkzeug ustid_bestaetigungen (Postgres)"
       kontakteMitDieserNummer: [{ name: "Neukunde BV" }],
     });
     expect(await run({ ustid: "DE136695976" })).toEqual({ ustId: "DE136695976", hinweis: expect.stringContaining("anderen EU-Mitgliedstaats") });
+  });
+
+  it("nennt nach dem Löschen eines doppelten Kontakts den verbleibenden, nicht den gelöschten (#3830)", async () => {
+    const [bleibt, doppelt] = await sql`insert into contacts (name, ust_id, land) values
+      ('Polderwerk BV', 'NL987654321B01', 'NL'), ('Polderwerk B.V.', 'NL987654321B01', 'NL') returning id`;
+    await sql`insert into ustid_bestaetigungen (contact_id, art, anfragende_ustid, angefragte_ustid, status, anfrage_zeitpunkt, antwort, created_by)
+      values (${doppelt!.id}, 'einfach', 'DE136695976', 'NL987654321B01', 'evatr-0000', now(), '{}', ${actor})`;
+    const { deleteContact } = await import("../stammdaten/index.ts");
+    await deleteContact(actor, doppelt!.id);
+    const ergebnis = await run({ ustid: "NL987654321B01" });
+    expect(ergebnis).toMatchObject({
+      letzteAntwort: { art: "einfach", gueltig: true, frisch: true },
+      kontakteMitDieserNummer: [{ name: "Polderwerk BV", link: expect.stringMatching(new RegExp(`/kontakte/${bleibt!.id}$`)) }],
+    });
+    expect(ergebnis).not.toHaveProperty("kontakt");
   });
 
   it("findet ohne Antwort auch Kontakte, deren Nummer mit Punkten oder GR gespeichert ist", async () => {
@@ -163,6 +196,17 @@ describe.skipIf(!testDatabaseUrl)("MCP-Werkzeug ustid_bestaetigungen (Postgres)"
       { ustId: "FR12345678901", kunde: "Seine SARL", letzteAntwort: expect.objectContaining({ gueltig: true, frisch: false }) },
     ]);
     expect(await run({ quartal: "2026-Q2" })).toMatchObject({ zm: { quartal: "2026-Q2", nummern: 0 }, ohneFrischeGueltigeAntwort: [] });
+  });
+
+  it("nimmt bei jährlicher Meldung das Kalenderjahr (§ 18a Abs. 9 UStG, #2717)", async () => {
+    await sql`insert into vat_frequencies (year, from_month, frequency, zm_jaehrlich) values (2026, 1, 'keine', true)`;
+    try {
+      const jahr = { quartal: "2026", bezeichnung: "Kalenderjahr 2026", frist: "2027-01-25" };
+      expect((await run()).zm).toMatchObject(jahr);
+      expect((await run({ quartal: "2026" })).zm).toMatchObject(jahr);
+    } finally {
+      await sql`delete from vat_frequencies`;
+    }
   });
 
   it("sagt abgeschaltet, dass die Bestätigung aus ist, und zeigt die Antworten weiter", async () => {

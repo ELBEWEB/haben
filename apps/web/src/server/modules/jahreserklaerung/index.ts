@@ -8,6 +8,7 @@
 export { abschlussVermerkSchema, nimmAbschlussVermerkZurueck, vermerkeAbschluss } from "./abschluss-vermerke.ts";
 export { jahreserklaerungAbgabe, loadAnnualProtocol } from "./abgaben.ts";
 export { annualOverview, checkAnnual, euerYear, submitAnnual } from "./annual.ts";
+export { sammelpostenMischungImJahr } from "./sammelposten-mischung.ts";
 export { AnnualError } from "./fehler.ts";
 export {
   type ArbeitszimmerAufstellungDatei,
@@ -23,6 +24,7 @@ export { meinElsterWerte } from "./mein-elster.ts";
 export { vermerkBetrag, vermerkFelder, vermerkPruefung, vermerkeJahresabgabe } from "./vermerk.ts";
 export { erklaerteZeilen, speichereErklaerteZeilen, zeilenwerteSchema } from "./zeilenwerte.ts";
 export { ustAbschluss } from "./ust-abschluss.ts";
+export { EroeffnungsbilanzError, eroeffnungsbilanzPdf, eroeffnungsbilanzStand } from "./eroeffnungsbilanz.ts";
 export { HinterlegungError, hinterlegungAngabenSchema, hinterlegungPdf, hinterlegungStand, type HinterlegungStand } from "./hinterlegung.ts";
 export {
   bilanzVermerkeFuer,

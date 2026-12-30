@@ -1,6 +1,7 @@
 import { datumDeutsch } from "./period.ts";
 import { AssetError, linearSpecialSchedule, specialDepreciationIssues, type SpecialDepreciationAmount } from "./afa-sonder.ts";
 import { DEGRESSIVE_PERIODS_TEXT, formatDegressiveRate, isElektroDate, MEMO_VALUE, maxDegressiveRate } from "./afa-methoden.ts";
+import { type AssetAddition, additionIssues, additionSchedule, withFirstYearAdditions } from "./afa-nachtrag.ts";
 import { afaJahr, jahresbeginn, letzterMonat, monthIndex, planEnds, stepSchedule } from "./afa-stufenplan.ts";
 import { addDays } from "./holidays.ts";
 import type { BasisPoints, Cents } from "./money.ts";
@@ -50,7 +51,7 @@ export const ASSET_KINDS = {
 export type AssetKind = keyof typeof ASSET_KINDS;
 export const ASSET_KIND_KEYS = Object.keys(ASSET_KINDS) as [AssetKind, ...AssetKind[]];
 
-/** Grenzen netto in Cent (bzw. brutto ohne Vorsteuerabzug) */
+/** Grenzen netto in Cent, auch ohne Vorsteuerabzug */
 export const GWG_LIMIT: Cents = 80_000;
 export const SAMMELPOSTEN_MIN: Cents = 25_001;
 export const SAMMELPOSTEN_MAX: Cents = 100_000;
@@ -180,8 +181,6 @@ export interface ScheduleAsset {
   acquisitionDate: string;
   /** Anschaffungskosten netto (ohne Vorsteuerabzug brutto) */
   cost: Cents;
-  /** Netto für die Grenzen von GWG und Sammelposten, wenn cost die nicht abziehbare Vorsteuer enthält */
-  netCost?: Cents;
   method: AssetMethod;
   /** Nur bei linear und degressiv */
   usefulLifeMonths: number | null;
@@ -198,6 +197,8 @@ export interface ScheduleAsset {
   /** Ausgeschieden (Verkauf, Entnahme, Verschrottung); im Monat des Abgangs wird noch abgeschrieben */
   disposalDate?: string | null;
   specialDepreciation?: readonly SpecialDepreciationAmount[];
+  /** Nachträgliche Anschaffungskosten (#3938); `cost` bleibt der ursprüngliche Betrag */
+  additions?: readonly AssetAddition[];
   /** Monat, in dem das Wirtschaftsjahr der Firma beginnt (#2880); die Jahre im Plan sind Wirtschaftsjahre. Vorgabe Januar */
   beginnMonat?: number;
 }
@@ -206,7 +207,7 @@ export interface ScheduleYear {
   year: number;
   /** Buchwert am Jahresanfang (bzw. zum ersten Tag in Haben) */
   opening: Cents;
-  /** Zugang im Jahr der Anschaffung */
+  /** Zugang im Jahr der Anschaffung und nachträgliche Anschaffungskosten des Jahres */
   addition: Cents;
   depreciation: Cents;
   specialDepreciation?: Cents;
@@ -215,8 +216,6 @@ export interface ScheduleYear {
   /** Buchwert am Jahresende */
   closing: Cents;
 }
-
-export { AssetError } from "./afa-sonder.ts";
 
 /** Ob ein Tag der erste eines Wirtschaftsjahres ist */
 const amJahresbeginn = (date: string, asset: ScheduleAsset) => jahresbeginn(afaJahr(date, asset), asset) === date;
@@ -239,16 +238,23 @@ export function openingDateIssue(openingDate: string, acquisitionDate?: string |
     : "Der erste Tag in Haben ist ein Monatserster; der Restbuchwert gilt zum Vortag.";
 }
 
-/** Prüft die Eingaben; leer = in Ordnung */
-export function assetIssues(asset: ScheduleAsset): string[] {
-  const issues: string[] = [];
+/**
+ * Grenzen von GWG und Sammelposten (§ 6 Abs. 2 und 2a EStG) gegen den Nettobetrag, auch wenn die Anschaffungskosten die
+ * nicht abziehbare Vorsteuer enthalten (§ 9b Abs. 1 EStG, R 9b Abs. 2 EStR); leer = in Ordnung. Geprüft wird beim
+ * Entstehen der Anlage, nicht in assetIssues: Der Plan rechnet mit den Anschaffungskosten (#3922).
+ */
+export function wertgrenzenIssues(method: AssetMethod, net: Cents): string[] {
+  if (method === "gwg" && net > GWG_LIMIT) return ["Als GWG nur bis 800 € netto"];
+  if (method === "sammelposten" && (net < SAMMELPOSTEN_MIN || net > SAMMELPOSTEN_MAX)) return ["Sammelposten nur von 250,01 € bis 1.000 € netto"];
+  return [];
+}
+
+/** Prüft die Eingaben ohne die Wertgrenzen (wertgrenzenIssues); leer = in Ordnung */
+export function assetIssues(eingabe: ScheduleAsset): string[] {
+  const asset = withFirstYearAdditions(eingabe);
+  const issues = additionIssues(eingabe);
   if (asset.cost <= 0) issues.push("Anschaffungskosten müssen positiv sein");
   if (usesUsefulLife(asset.method) && (!asset.usefulLifeMonths || asset.usefulLifeMonths < 1)) issues.push("Nutzungsdauer fehlt");
-  const net = asset.netCost ?? asset.cost;
-  if (asset.method === "gwg" && net > GWG_LIMIT) issues.push("Als GWG nur bis 800 € netto");
-  if (asset.method === "sammelposten" && (net < SAMMELPOSTEN_MIN || net > SAMMELPOSTEN_MAX)) {
-    issues.push("Sammelposten nur von 250,01 € bis 1.000 € netto");
-  }
   if (asset.opening) {
     if (asset.opening.date < asset.acquisitionDate) issues.push("Der erste Tag in Haben liegt vor der Anschaffung");
     if (asset.opening.bookValue < 0 || asset.opening.bookValue > asset.cost) issues.push("Restbuchwert muss zwischen 0 und den Anschaffungskosten liegen");
@@ -315,7 +321,7 @@ function takeoverIssues(asset: ScheduleAsset): string[] {
     const beginn = jahresbeginn(openingYear, asset);
     return [`Degressive und Elektro-AfA nur zum ${beginn.slice(8, 10)}.${beginn.slice(5, 7)}. eines Jahres nach der Anschaffung übernehmen`];
   }
-  const plan = depreciationSchedule({ ...asset, opening: null, disposalDate: null }, openingYear - 1);
+  const plan = depreciationSchedule({ ...asset, opening: null, disposalDate: null, additions: [] }, openingYear - 1);
   const expected = plan.find((r) => r.year === openingYear - 1)?.closing ?? 0;
   if (Math.abs(expected - opening.bookValue) > years * 100) {
     const euro = (expected / 100).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -331,9 +337,11 @@ function takeoverIssues(asset: ScheduleAsset): string[] {
  * (bzw. der übernommene Buchwert) abgeschrieben sind. Mit Erinnerungswert bleibt 1 € stehen; der Plan reicht
  * dann bis untilYear (bzw. bis zum Abgang), damit jedes Jahr bis dahin seinen Buchwert hat.
  */
-export function depreciationSchedule(asset: ScheduleAsset, untilYear?: number): ScheduleYear[] {
-  const issues = assetIssues(asset);
+export function depreciationSchedule(eingabe: ScheduleAsset, untilYear?: number): ScheduleYear[] {
+  const issues = assetIssues(eingabe);
   if (issues.length > 0) throw new AssetError(issues.join(", "));
+  const asset = withFirstYearAdditions(eingabe);
+  if (asset.additions?.length && asset.method !== "degressiv") return additionSchedule(asset, untilYear, depreciationSchedule);
   if (asset.opening) {
     const transferYear = afaJahr(asset.opening.date, asset);
     if (asset.specialDepreciation?.some(({ year, amount }) => year < transferYear && amount > 0)) {

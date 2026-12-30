@@ -2,6 +2,7 @@ import { expect, type Page, test } from "@playwright/test";
 import { currentDay, SESSION, UEBERSICHT_TITEL } from "./daten.ts";
 import { axeVerstoesse } from "./einrichtung.ts";
 import { HANDY } from "./kopfzeile.ts";
+import { planSperre } from "./plan-sperre.ts";
 import { gehe } from "./warten.ts";
 
 /*
@@ -13,6 +14,28 @@ import { gehe } from "./warten.ts";
  */
 
 test.use({ storageState: SESSION });
+planSperre(test, "geteilt");
+
+/** Paare von Texten im Element, deren Zeilen sich überdecken */
+function ueberlagerteTexte(element: Element): string[] {
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  const texte: { text: string; box: DOMRect }[] = [];
+  while (walker.nextNode()) {
+    const range = document.createRange();
+    range.selectNodeContents(walker.currentNode);
+    for (const box of range.getClientRects()) if (box.width > 1) texte.push({ text: walker.currentNode.textContent ?? "", box });
+  }
+  return texte.flatMap((a, i) =>
+    texte
+      .slice(i + 1)
+      .filter(
+        (b) =>
+          Math.min(a.box.right, b.box.right) - Math.max(a.box.left, b.box.left) > 1 &&
+          Math.min(a.box.bottom, b.box.bottom) - Math.max(a.box.top, b.box.top) > 4,
+      )
+      .map((b) => `${a.text} | ${b.text}`),
+  );
+}
 
 test("Liquidität: Horizont umschalten, Zeitraum aufklappen, Posten bis zur Quelle", async ({ page }) => {
   await gehe(page, "/auswertungen");
@@ -54,28 +77,29 @@ test("Liquidität: Überfälliges steht heute mit Status „Überfällig“ und 
   }
 });
 
-test("Liquidität: überfällige Forderungen ausblenden und 4 Wochen je Woche", async ({ page }) => {
-  await gehe(page, "/auswertungen/liquiditaet?horizont=4w");
-  const tabelle = page.getByRole("table", { name: "Liquiditätsvorschau 4 Wochen" });
-  await expect(tabelle.getByRole("columnheader", { name: "Woche" })).toBeVisible();
-  await page.getByLabel("Überfällige Forderungen einrechnen").uncheck();
-  await expect(page).toHaveURL(/ueberfaellige=false/);
-  await expect(page.getByLabel("Überfällige Forderungen einrechnen")).not.toBeChecked();
-  await expect(tabelle.locator("tbody tr").first()).toBeVisible();
-});
-
-test("Liquidität: Verbindlichkeiten zum Skonto-Termin, ab Werk aus, steht eingeschaltet in der Adresse", async ({ page }) => {
-  await gehe(page, "/auswertungen/liquiditaet?horizont=4w");
-  const schalter = page.getByLabel("Verbindlichkeiten zum Skonto-Termin");
-  await expect(schalter).not.toBeChecked();
-  await schalter.check();
-  await expect(page).toHaveURL(/horizont=4w&skonto=true/);
-  await expect(page.getByRole("table", { name: "Liquiditätsvorschau 4 Wochen" }).locator("tbody tr").first()).toBeVisible();
-  // Neu geladen aus der Adresse: Der Schalter bleibt an
-  await gehe(page, "/auswertungen/liquiditaet?horizont=4w&skonto=true");
-  await expect(page.getByLabel("Verbindlichkeiten zum Skonto-Termin")).toBeChecked();
-  await page.getByLabel("Verbindlichkeiten zum Skonto-Termin").uncheck();
-  await expect(page).not.toHaveURL(/skonto=/);
+test("Liquidität: Schalter für überfällige Forderungen und Skonto-Termin stehen in der Adresse, 4 Wochen je Woche", async ({ page }) => {
+  await test.step("überfällige Forderungen ausblenden und 4 Wochen je Woche", async () => {
+    await gehe(page, "/auswertungen/liquiditaet?horizont=4w");
+    const tabelle = page.getByRole("table", { name: "Liquiditätsvorschau 4 Wochen" });
+    await expect(tabelle.getByRole("columnheader", { name: "Woche" })).toBeVisible();
+    await page.getByLabel("Überfällige Forderungen einrechnen").uncheck();
+    await expect(page).toHaveURL(/ueberfaellige=false/);
+    await expect(page.getByLabel("Überfällige Forderungen einrechnen")).not.toBeChecked();
+    await expect(tabelle.locator("tbody tr").first()).toBeVisible();
+  });
+  await test.step("Verbindlichkeiten zum Skonto-Termin, ab Werk aus, steht eingeschaltet in der Adresse", async () => {
+    await gehe(page, "/auswertungen/liquiditaet?horizont=4w");
+    const schalter = page.getByLabel("Verbindlichkeiten zum Skonto-Termin");
+    await expect(schalter).not.toBeChecked();
+    await schalter.check();
+    await expect(page).toHaveURL(/horizont=4w&skonto=true/);
+    await expect(page.getByRole("table", { name: "Liquiditätsvorschau 4 Wochen" }).locator("tbody tr").first()).toBeVisible();
+    // Neu geladen aus der Adresse: Der Schalter bleibt an
+    await gehe(page, "/auswertungen/liquiditaet?horizont=4w&skonto=true");
+    await expect(page.getByLabel("Verbindlichkeiten zum Skonto-Termin")).toBeChecked();
+    await page.getByLabel("Verbindlichkeiten zum Skonto-Termin").uncheck();
+    await expect(page).not.toHaveURL(/skonto=/);
+  });
 });
 
 test("Liquidität am Handy: Horizont und Schalter stehen ganz im Bild", async ({ page }) => {
@@ -88,6 +112,21 @@ test("Liquidität am Handy: Horizont und Schalter stehen ganz im Bild", async ({
     expect(box!.x).toBeGreaterThanOrEqual(0);
     expect(box!.x + box!.width).toBeLessThanOrEqual(HANDY.width);
   }
+});
+
+test("Liquidität am Handy: Der Verlauf und seine Posten passen ins Bild, nichts liegt hinter dem Rand", async ({ page }) => {
+  await page.setViewportSize(HANDY);
+  await gehe(page, "/auswertungen/liquiditaet?horizont=12m");
+  await page.locator(".liq-table a[aria-expanded]").first().click();
+  await expect(page.locator(".liq-posten")).toBeVisible();
+  for (const tabelle of [".liq-table", ".liq-posten"]) {
+    const { inhalt, platz } = await page.locator(tabelle).evaluate((t) => ({ inhalt: t.scrollWidth, platz: t.clientWidth }));
+    expect(inhalt, tabelle).toBeLessThanOrEqual(platz);
+  }
+  // Statt der Spaltenköpfe nennt jeder Betrag, was er ist
+  const beschriftung = await page.locator(".liq-table > tfoot td:visible").evaluateAll((zellen) => zellen.map((z) => getComputedStyle(z, "::before").content));
+  expect(beschriftung).toEqual(['"Eingänge"', '"Ausgänge"', '"Ende"', '"Tiefster Stand"']);
+  expect(await axeVerstoesse(page)).toEqual([]);
 });
 
 // Der Mindestbestand gehört zu den Daten, die „mit-daten“ teilt: Brach der Test ab, bevor er ihn entfernte, entfernt ihn
@@ -130,6 +169,25 @@ test.describe("Mindestbestand", () => {
         .filter({ hasText: /^Kontostand unterschreitet Mindestbestand am \d\d\.\d\d\.\d{4}\. Erwartet .+ unter dem Mindestbestand von 10\.000\.000,00/ }),
     ).toBeVisible();
     await expect(page.locator(".chart .grenze")).toHaveCount(1);
+    // Die Tabelle markiert den ersten Zeitraum darunter, nur diesen
+    await expect(page.locator(".liq-table").getByText("Unter Mindestbestand")).toHaveCount(1);
+    await expect(page.locator(".liq-table > tbody > tr").first()).toContainText(/Unter Mindestbestand erstmals am \d\d\.\d\d\./);
+    // Am Handy steht der Status neben dem Ende, das mit Szenario eine Zeile mehr hat: Nichts liegt übereinander oder hinter dem Rand
+    for (const width of [HANDY.width, 320]) {
+      await page.setViewportSize({ width, height: HANDY.height });
+      await gehe(page, "/auswertungen/liquiditaet?horizont=12m&szenario=alle&tage=60");
+      const erste = page.locator(".liq-table > tbody > tr").filter({ hasText: "Unter Mindestbestand" });
+      // Am Monatsende liegt der nächste Werktag erst im zweiten Zeitraum, dann fehlt die Zeile im ersten: selbst ergänzen
+      await erste.locator('[data-label="Ende"]').evaluate((zelle) => {
+        if (!zelle.textContent?.includes("ohne Szenario"))
+          zelle.insertAdjacentHTML("beforeend", '<div class="small muted">ohne Szenario 17.851,70\u00a0€</div>');
+      });
+      expect(await erste.evaluate(ueberlagerteTexte), `${width} px`).toEqual([]);
+      const { inhalt, platz } = await page.locator(".liq-table").evaluate((t) => ({ inhalt: t.scrollWidth, platz: t.clientWidth }));
+      expect(inhalt, `${width} px`).toBeLessThanOrEqual(platz);
+    }
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await gehe(page, "/auswertungen/liquiditaet");
     // barrierefreiheit.spec.ts sieht die Seite ohne Mindestbestand; Hinweis und Linie nur hier
     expect(await axeVerstoesse(page)).toEqual([]);
 

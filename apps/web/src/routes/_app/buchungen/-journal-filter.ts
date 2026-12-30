@@ -12,3 +12,5 @@ export function journalPasst(text: string, kontonamen: readonly string[], query:
   if (!q) return true;
   return text.toLowerCase().includes(q) || kontonamen.some((name) => name.toLowerCase().includes(q));
 }
+
+export { KONTO_STELLEN } from "./-konto-stellen.ts";

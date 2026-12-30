@@ -39,7 +39,7 @@ describe.skipIf(!testDatabaseUrl)("Rechnung zur Auftragsbestätigung (Postgres)"
 
   beforeEach(async () => {
     await leeren(sql)`truncate delivery_notes, delivery_note_drafts, order_confirmations, quote_choices, quote_lines, quotes,
-      quote_number_counters, invoices, invoice_number_counters, journal_lines, journal_entries, contact_versions, contacts, letterhead_profiles,
+      quote_number_counters, invoices, invoice_number_counters, journal_lines, journal_entries, contact_versions, contacts, text_blocks, letterhead_profiles,
       company, order_confirmation_number_counters, delivery_note_number_counters cascade`;
     await sql`insert into company (id, name, strasse, plz, ort, email, steuernummer, ust_id, bundesland, iban, bic, bank)
       values (1, 'Testfirma', 'Musterstraße 1', '93047', 'Regensburg', 'rechnung@example.com', '198/113/10010', 'DE123456789', 'BY',
@@ -105,6 +105,31 @@ describe.skipIf(!testDatabaseUrl)("Rechnung zur Auftragsbestätigung (Postgres)"
       [0, 10_000],
       [0, 4_000],
     ]);
+  });
+
+  it("Teilrechnung behält Überschrift und Zwischensumme einer Position, die sie nicht berechnet", async () => {
+    const position = (description: string, extra: object = {}) => ({ ...lines[0]!, description, quantity: 1_000, ...extra });
+    const confirmation = await bestaetigung({
+      lines: [
+        position("Fundament", { heading: "Vorbereitung" }),
+        position("Aushub"),
+        position("Montage", { heading: "Ausführung" }),
+        position("Abnahme", { subtotalAfter: true }),
+      ],
+    });
+    const gliederung = async (positionen: number[]) => {
+      const quantities = positionen.map((position) => ({ position, quantity: 1_000 }));
+      const invoice = await rechnungen.confirmationToInvoice(actor, confirmation.id, heute, { quantities });
+      return sql`select confirmation_position as position, heading, subtotal_after as zwischensumme from invoice_lines
+        where invoice_id = ${invoice.id} order by position`;
+    };
+    // „Vorbereitung“ geht auf den Aushub über, die Zwischensumme der Abnahme auf die Montage
+    expect(await gliederung([2, 3])).toEqual([
+      { position: 2, heading: "Vorbereitung", zwischensumme: false },
+      { position: 3, heading: "Ausführung", zwischensumme: true },
+    ]);
+    // Aus einem Abschnitt ohne berechnete Position kommt nichts mit; „Ausführung“ steht auch auf der zweiten Rechnung
+    expect(await gliederung([4])).toEqual([{ position: 4, heading: "Ausführung", zwischensumme: true }]);
   });
 
   it("eigene Auftragsnummer der Bestätigung geht als BT-14 in die Rechnung", async () => {
@@ -226,6 +251,25 @@ describe.skipIf(!testDatabaseUrl)("Rechnung zur Auftragsbestätigung (Postgres)"
     await sql`update quotes set decided_at = '2026-10-01T10:00:00+02:00' where id = ${quote.id}`;
     const { confirmation } = await confirmations.createOrderConfirmation(actor, { quoteId: quote.id }, "2026-10-02", { id: crypto.randomUUID() });
     expect((await rechnungen.confirmationToInvoice(actor, confirmation.id, heute)).letterheadProfileId).toBe(studio);
+  });
+
+  it("Profil der Bestätigung gelöscht: Rechnung mit Profil und Kopftext des Kunden, nicht gemischt (#245)", async () => {
+    const stammdaten = await import("../stammdaten/index.ts");
+    const anlegen = (name: string) => stammdaten.markenprofilAnlegen(actor, { name, brand: "", email: "", phone: "", website: "", bankverbindungId: null });
+    const studio = await anlegen("Studio");
+    const confirmation = await bestaetigung();
+    const frueher = (await sql`select document #>> '{seller,profil,id}' as frueher from order_confirmations where id = ${confirmation.id}`)[0]!.frueher;
+    // Danach wird ein anderes Profil Standard, das der Bestätigung gelöscht; der Kunde bevorzugt das Studio
+    await stammdaten.markenprofilAlsStandard(actor, await anlegen("Beratung"));
+    await stammdaten.markenprofilLoeschen(actor, frueher);
+    await sql`update contacts set letterhead_profile_id = ${studio} where id = ${contactId}`;
+    for (const [text, letterheadProfileId] of [
+      ["Für alle", null],
+      ["Vom Studio", studio],
+    ] as const) {
+      await stammdaten.createTextBlock(actor, { name: text, kind: "kopf", text, contactId: null, standardFuer: "rechnung", letterheadProfileId });
+    }
+    expect(await rechnungen.confirmationToInvoice(actor, confirmation.id, heute)).toMatchObject({ letterheadProfileId: studio, intro: "Vom Studio" });
   });
 
   it("Rechnung aus Angebot storniert: Rechnung zur Bestätigung wieder möglich", async () => {

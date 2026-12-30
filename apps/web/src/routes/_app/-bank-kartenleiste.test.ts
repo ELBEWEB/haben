@@ -26,11 +26,17 @@ const karte = (k: Partial<Kontokarte> = {}): Kontokarte => ({
   status: null,
   zugang: null,
   fehler: null,
+  ohneDatei: false,
+  einrichten: null,
+  externeQuelle: false,
+  testdaten: false,
   ...k,
 });
 const abruf = (a: Partial<KontoAbruf> = {}) =>
   ({
-    beschaeftigt: false,
+    alleGesperrt: false,
+    alleGrund: null,
+    zugangGesperrt: () => false,
     abrufbar: () => ({ geht: true, grund: null }),
     laeuft: () => false,
     abrufen: vi.fn(),
@@ -58,6 +64,13 @@ describe("Kacheln der Konten", () => {
 
   it("nennen statt der Zeit, was den Saldo einschränkt", () => {
     expect(text(kacheln([karte({ vorbehalt: "Summe seit 02.12." })]))).toBe("|Girokonto|Summe seit 02.12.|1.234,56\u00a0€|3 offen|");
+  });
+
+  it("kennzeichnen ein Konto mit Testdaten neben dem Namen, auch mit Status (#4175)", () => {
+    const status = { text: "Fehlgeschlagen", tone: "danger", emphasis: "urgent", detail: null } as unknown as Kontokarte["status"];
+    expect(text(kacheln([karte({ testdaten: true })]))).toBe("|Girokonto|Testdaten|aktualisiert |06:00|1.234,56\u00a0€|3 offen|");
+    expect(text(kacheln([karte({ testdaten: true, status })]))).toContain("|Girokonto|Testdaten|Fehlgeschlagen|");
+    expect(kacheln([karte()])).not.toContain("Testdaten");
   });
 
   it("stellen ab zwei Konten „Alle Konten“ voran und markieren genau das Konto der Adresse", () => {
@@ -110,11 +123,62 @@ describe("Aktionen des gewählten Kontos im Seitenkopf", () => {
     expect(html).toContain("Datei importieren");
   });
 
+  it.each(["googleplay", "appstore"])("%s ohne Zugang: „Abruf einrichten“ statt „Datei importieren“ (#3940)", (einrichten) => {
+    const k = karte({ ohneDatei: true, einrichten });
+    expect(punkte(k, abruf(), false).map((p) => p.label)).toEqual([
+      "Abruf einrichten",
+      "Umsatz eintragen …",
+      "Kontoauszüge",
+      "Name und Zweck …",
+      "Alle Verbindungen",
+    ]);
+    const html = kopf(k);
+    expect(html).toContain("Abruf einrichten");
+    expect(html).not.toContain("Datei importieren");
+    expect(html).not.toContain('id="bank-datei-import"');
+  });
+
+  it("Store mit Zugang: „Verbindung bearbeiten“ als Knopf, einmal, ohne Datei (#3940)", () => {
+    const k = karte({ ohneDatei: true, zugang: { art: "store", verbindungId: "appstore" } });
+    expect(punkte(k, abruf(), false).map((p) => p.label)).toEqual([
+      "Verbindung bearbeiten",
+      "Umsatz eintragen …",
+      "Kontoauszüge",
+      "Name und Zweck …",
+      "Alle Verbindungen",
+    ]);
+  });
+
+  it("SumUp: „Umsatz eintragen …“ als Knopf statt „Datei importieren“ (#3940)", () => {
+    const html = kopf(karte({ ohneDatei: true }));
+    expect(html).toContain("Umsatz eintragen …");
+    expect(html).not.toContain("Datei importieren");
+  });
+
+  it("ohne Datei und ohne Eintragen von Hand: kein Knopf, nur das Menü (#3940)", () => {
+    // Stillgelegtes Konto, das von Hand nichts mehr annimmt
+    expect(kopf(karte({ id: "zu", ohneDatei: true })).match(/<button/g)).toHaveLength(1);
+  });
+
   it("gesperrter Abruf nennt seinen Grund am Knopf", () => {
     const gesperrt = abruf({ abrufbar: () => ({ geht: false, grund: { id: "grund", text: "Erst morgen wieder." } }) } as unknown as Partial<KontoAbruf>);
     const html = kopf(karte({ zugang: { art: "enablebanking", verbindungId: "v" } }), gesperrt);
     expect(html).toContain('<span id="grund">Erst morgen wieder.</span>');
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*aria-describedby="grund"/);
+  });
+
+  it("gesperrtes „Alle abrufen“ nennt seinen Grund am Knopf (#3863)", () => {
+    const html = kopf(null, abruf({ alleGesperrt: true, alleGrund: { id: "alle", text: "Erst das Formular." } }));
+    expect(html).toContain('<span id="alle">Erst das Formular.</span>');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*aria-describedby="alle"[^>]*>.*?Alle abrufen/);
+  });
+
+  it("„Verbindung bearbeiten“ ist gesperrt wie „Jetzt abrufen“ und zeigt auf denselben Grund (#3863)", () => {
+    const zugang = { art: "fints", verbindungId: "v" } as const;
+    const punkt = (a: KontoAbruf) => punkte(karte({ zugang }), a, true).find((p) => p.label === "Verbindung bearbeiten");
+    const gesperrt = { zugangGesperrt: () => true, abrufbar: () => ({ geht: false, grund: { id: "grund", text: "„Alle abrufen“ läuft." } }) };
+    expect(punkt(abruf(gesperrt))).toMatchObject({ disabled: true, beschreibung: "grund" });
+    expect(punkt(abruf())).toMatchObject({ disabled: false, beschreibung: undefined });
   });
 
   it("alle Konten ohne Verbindung: nur das Menü", () => {

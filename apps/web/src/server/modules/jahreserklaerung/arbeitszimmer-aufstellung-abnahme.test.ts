@@ -254,10 +254,10 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer: Abnahme und 
     // E6003101-Zeile = Summe betrieblich; kein Abgleich, weil beide gleich sind; Summe in Euro trägt dasselbe Netto
     const summeBetrieblich = rows.reduce((summe, z) => summe + z.betrieblich, 0);
     expect(summeBetrieblich).toBe(12_150);
-    expect(a.e6003101).toBe(12_150);
+    expect(a.euerAufwendungen).toBe(12_150);
     expect(await annual.euerYear(2025).then((e) => e.figures.arbeitszimmer)).toBe(12_150);
     expect(a.zusammenfassung).toEqual({ netto: 12_150, steuer: 4_525, brutto: 16_675, privat: 32_725, gesamt: 49_400, vorsteuerAbziehbar: 4_525 });
-    expect(a.zusammenfassung.netto).toBe(a.e6003101);
+    expect(a.zusammenfassung.netto).toBe(a.euerAufwendungen);
     expect(a.hinweise.filter((h) => h.startsWith("Abgleich mit der Anlage EÜR"))).toEqual([]);
     expect(a.belege.map((b) => b.id)).toEqual(["A", "B", "C"]);
 
@@ -291,6 +291,9 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer: Abnahme und 
   it("Jahr mit Daten ohne Journal hat kein Blatt und die Route antwortet 404; gebucht liefert sie das PDF", async () => {
     const { Route } = await import("../../../routes/api/jahreserklaerung/arbeitszimmer.$jahr.ts");
     const { handlers } = Route.options.server as { handlers: { GET: (args: { request: Request; params: { jahr: string } }) => Promise<Response> } };
+    /** Der Name, wie ihn der Browser aus `Content-Disposition` liest */
+    const dateiname = (r: Response) =>
+      decodeURIComponent(/^attachment; filename\*=UTF-8''([A-Za-z0-9\-._~!%]+)$/.exec(r.headers.get("content-disposition")!)![1]!);
     const abruf = (jahr: string) => handlers.GET({ request: new Request(`http://localhost/api/jahreserklaerung/arbeitszimmer/${jahr}`), params: { jahr } });
 
     // Beleg im Bestand, aber keine Journalbuchung: Das Jahr hat Daten und trotzdem kein Blatt
@@ -310,13 +313,29 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer: Abnahme und 
     const antwort = await abruf("2025");
     expect(antwort.status).toBe(200);
     expect(antwort.headers.get("content-type")).toBe("application/pdf");
-    expect(antwort.headers.get("content-disposition")).toContain("Jahresaufstellung-Arbeitszimmer-2025.pdf");
+    expect(dateiname(antwort)).toBe("Jahresaufstellung-Arbeitszimmer-2025-Testfirma.pdf");
     const pdf = new Uint8Array(await antwort.arrayBuffer());
     expect(new TextDecoder().decode(pdf.slice(0, 5))).toBe("%PDF-");
     const text = pdfText(pdf);
     expect(text.split("\f").filter((s) => s.trim() !== "")).toHaveLength(3);
     expect(text).toContain("Steuerpflichtiger: Testfirma");
     expect(text).toContain("100,00");
+
+    // Haben speichert das Blatt nicht: Dateiname und PDF nennen den heutigen Namen des Betriebs (#2535)
+    await sql`update company set name = 'Käthe Groß IT · Beratung e.K.' where id = 1`;
+    const umbenannt = await abruf("2025");
+    expect(dateiname(umbenannt)).toBe("Jahresaufstellung-Arbeitszimmer-2025-Käthe-Groß-IT-Beratung-e.K.pdf");
+    expect(pdfText(new Uint8Array(await umbenannt.arrayBuffer()))).toContain("Steuerpflichtiger: Käthe Groß IT · Beratung e.K.");
+    await sql`update company set name = ${'A/B "Bau"\r\nX: 1; ../GbR.'} where id = 1`;
+    expect(dateiname(await abruf("2025"))).toBe("Jahresaufstellung-Arbeitszimmer-2025-A-B-Bau-X-1;-..-GbR.pdf");
+    // 200 Byte − 36 − „-“ − „.pdf“ = 159: 79 Umlaute
+    await sql`update company set name = ${"ü".repeat(200)} where id = 1`;
+    expect(dateiname(await abruf("2025"))).toBe(`Jahresaufstellung-Arbeitszimmer-2025-${"ü".repeat(79)}.pdf`);
+    // Eine unpassende Adresse gibt keinen Dateinamen
+    for (const jahr of ["abc", "2025\r\nSet-Cookie: a=1", "../2025", "2025.5", "1999"]) {
+      const unpassend = await abruf(jahr);
+      expect([jahr, unpassend.status, unpassend.headers.get("content-disposition")]).toEqual([jahr, 404, null]);
+    }
   }, 60_000);
 
   it("Stornozeile trägt ihr Minus in den Spalten des PDF und die Summe in Euro steht auf 0,00", async () => {

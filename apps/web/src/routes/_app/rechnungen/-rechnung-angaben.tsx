@@ -1,4 +1,4 @@
-import { describeExchangeRate, formatEuro, gruppierteIban, TAX_TREATMENTS } from "@haben/core";
+import { belegartWorte, describeExchangeRate, formatEuro, gruppierteIban, TAX_TREATMENTS } from "@haben/core";
 import { Link } from "@tanstack/react-router";
 import { LockedAndArchived } from "../../../components/ArchiveStatus.tsx";
 import { BuchungLinks } from "../../../components/Ledger.tsx";
@@ -13,6 +13,7 @@ export function RechnungAngaben({ data, cancelled }: { data: Detail; cancelled: 
   const { invoice, corrects } = data;
   const { factoring } = invoice;
   const buyer = invoice.buyer as { name: string } | null;
+  const kaution = data.lines.reduce((summe, line) => summe + (line.kaution ? line.net : 0), 0);
   const schreiben = useBereichAktiv("rechnungserstellung");
   return (
     <section className="card" aria-labelledby="facts-heading">
@@ -20,7 +21,7 @@ export function RechnungAngaben({ data, cancelled }: { data: Detail; cancelled: 
       <dl className="facts">
         <dt>Kunde</dt>
         <dd>{buyer?.name ?? "–"}</dd>
-        <dt>Rechnungsdatum</dt>
+        <dt>{belegartWorte(invoice.documentType).datum}</dt>
         <dd>{formatDate(invoice.issueDate)}</dd>
         {invoice.kind === "rechnung" &&
           (invoice.paymentMethod === "bereits_bezahlt" && invoice.paidOn ? (
@@ -32,7 +33,8 @@ export function RechnungAngaben({ data, cancelled }: { data: Detail; cancelled: 
             </>
           ) : (
             <>
-              <dt>Fällig</dt>
+              {/* Mit Raten (#4065) gelten deren Termine, sie stehen in der Karte „Ratenzahlung“ */}
+              <dt>{data.statusFacts?.raten ? "Fällig laut Rechnung" : "Fällig"}</dt>
               <dd>{formatDate(invoice.dueDate)}</dd>
             </>
           ))}
@@ -54,6 +56,12 @@ export function RechnungAngaben({ data, cancelled }: { data: Detail; cancelled: 
         <dd className="amount">{formatEuro(invoice.net)}</dd>
         <dt>Umsatzsteuer</dt>
         <dd className="amount">{formatEuro(invoice.tax)}</dd>
+        {kaution !== 0 && (
+          <>
+            <dt>Kaution (ohne Umsatzsteuer)</dt>
+            <dd className="amount">{formatEuro(kaution)}</dd>
+          </>
+        )}
         <dt>Brutto</dt>
         <dd className="amount" style={{ fontWeight: 600 }}>
           {formatEuro(invoice.gross)}
@@ -122,7 +130,7 @@ export function RechnungAngaben({ data, cancelled }: { data: Detail; cancelled: 
                     {d.number ?? "Entwurf"}
                   </Link>
                 ))
-              ) : cancelled || !schreiben ? (
+              ) : cancelled || !schreiben || !data.abziehbar ? (
                 "–"
               ) : (
                 <Link to="/rechnungen/neu" search={{ schluss: invoice.id }}>
@@ -158,14 +166,14 @@ export function RechnungAngaben({ data, cancelled }: { data: Detail; cancelled: 
             <dt>Bezieht sich auf</dt>
             <dd>
               <Link to="/rechnungen/$id" params={{ id: corrects.id }}>
-                Rechnung {corrects.number}
+                {belegartWorte(corrects.documentType).wort} {corrects.number}
               </Link>
             </dd>
           </>
         )}
       </dl>
       <p className="small muted" style={{ margin: 0, overflowWrap: "anywhere" }}>
-        SHA-256 PDF {invoice.pdfSha256?.slice(0, 16)}…
+        SHA-256 {invoice.xmlFileSha256 ? "XML" : "PDF"} {(invoice.xmlFileSha256 ?? invoice.pdfSha256)?.slice(0, 16)}…
       </p>
     </section>
   );

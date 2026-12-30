@@ -22,7 +22,8 @@ const DESCRIPTION = [
   "Entwürfe der einen Quelle fest, die in Haben beim Anlegen gewählt wurde (samt Buchung), und versendet sie auf Wunsch;",
   "unbezahlte nur, wenn am Token zusätzlich „Auch unbezahlte Entwürfe“ gewählt ist. Ein Token mit belege:buchen bucht Belege",
   "ohne Klick in Haben, mit denselben Prüfungen und nur in der Version, die das Programm gelesen hat. Ein Token mit",
-  "rechnungen:mahnen mahnt überfällige Rechnungen derselben Quelle, ohne zu buchen.",
+  "rechnungen:mahnen mahnt überfällige Rechnungen derselben Quelle, ohne zu buchen. Ein Token mit lieferscheine:festschreiben",
+  "schreibt Lieferscheine derselben Quelle fest, die zu einer Rechnung gehören.",
   "Storno, Korrektur und ELSTER bleiben ein Klick in Haben.",
   "",
   "Anmeldung mit einem API-Token aus Einstellungen › KI-Assistenten und API als `Authorization: Bearer hb_…`. Jeder",
@@ -131,7 +132,7 @@ function buildDocument() {
     externalDocs: { description: "Dokumentation", url: DOCS },
     servers: [{ url: "/api/v1" }],
     tags: [
-      { name: "Kontakte", description: "Kunden; versioniert, nicht löschbar" },
+      { name: "Kontakte", description: "Kunden; versioniert, über die API nicht löschbar" },
       { name: "Tags", description: "Tags zum Ordnen und Filtern lesen; umbenannt, zusammengeführt und gelöscht wird in Haben" },
       {
         name: "Lastschriftmandate",
@@ -155,9 +156,13 @@ function buildDocument() {
           "Eingangsbelege hochladen und ihren Stand lesen; mit eigenen Rechten ihre Dateien herunterladen, ungebuchte Belege ändern und buchen, Storno bleibt in Haben",
       },
       { name: "Anlagen", description: "Anlagenverzeichnis mit AfA, Restbuchwert und Beleg lesen; angelegt und abgeschrieben wird in Haben" },
+      { name: "Ist-Kosten", description: "Gebuchte Aufwandszeilen mit Kostenstellen für den Abgleich mit der Projektplanung" },
       { name: "Artikel", description: "Katalogartikel lesen, anlegen und ändern" },
       { name: "Leistungen", description: "Zeiteinträge je Kunde, auch aus Zeiterfassungsprogrammen wie Kimai; abgerechnet wird in Haben" },
-      { name: "Bank", description: "Bankumsätze nach dem Importvertrag in freigegebene Quellen liefern; zugeordnet und gebucht wird in Haben" },
+      {
+        name: "Bank",
+        description: "Bankumsätze mit ihren Zuordnungen lesen und nach dem Importvertrag in freigegebene Quellen liefern; zugeordnet und gebucht wird in Haben",
+      },
       { name: "Übersicht", description: "Stand auf einen Blick und offene Posten lesen, für die Anzeige in eigenen Programmen" },
       {
         name: "Webhooks",
@@ -171,7 +176,7 @@ function buildDocument() {
         token: {
           type: "http",
           scheme: "bearer",
-          description: `API-Token aus Haben (hb_…). Rechte: ${TOKEN_SCOPES.filter((s) => s !== "haben:lesen" && s !== "adressbuch:lesen")
+          description: `API-Token aus Haben (hb_…). Rechte: ${TOKEN_SCOPES.filter((s) => !s.startsWith("haben:") && s !== "adressbuch:lesen")
             .map((s) => `${s} (${TOKEN_SCOPE_LABELS[s]})`)
             .join(", ")}.`,
         },

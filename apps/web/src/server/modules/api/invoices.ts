@@ -1,25 +1,35 @@
-import { invoiceDueDate, mitFestemSatz, zahlungsVorgabe } from "@haben/core";
+import { arbeitskostenFelder, discountFromColumns, invoiceDueDate, mitFestemSatz, naechsteRate, zahlungsVorgabe } from "@haben/core";
 import type { z } from "zod";
+import { ohneEuKunde } from "../../../lib/eu-kunde.ts";
+import { referenzWerte } from "../../../lib/referenzen.ts";
 import {
   activeInvoiceByReference,
   createDraftForReference,
   latestInvoiceIds,
   createDraft,
+  deductionIds,
   deleteDraft,
+  draftChangedSince,
   draftInputOf,
   draftSchema,
   getInvoice,
+  invoiceIdsMergedFrom,
   listInvoices,
   newDraftDefaults,
   rechnungZahlungen,
   updateDraft,
+  withDraftVersion,
   type Invoice,
   type InvoiceLine,
+  type RatenStand,
   type Zahlungszeile,
 } from "../rechnungen/index.ts";
-import { getContact, listMandates, loadCompany, type Contact } from "../stammdaten/index.ts";
-import { fail, noContent, notFound, ok, validate, type ApiRequest, type ApiResult } from "./http.ts";
+import { getContact, listMandates, loadCompany } from "../stammdaten/index.ts";
+import { repeatWhenDraftChanged } from "./draft-changed.ts";
+import { fail, issuesOnlyAt, noContent, notFound, ok, validate, type ApiRequest, type ApiResult } from "./http.ts";
+import { deductsWithoutSchluss, missingDeducts, replacedWithReference, returnedDeduction, withFieldIssues, withLowerCaseIds } from "./invoice-variant.ts";
 import { kundenSteuer } from "./kontakt-steuer.ts";
+import { contactDefaults, vorgabenNachKundenwechsel } from "./kontakt-vorgaben.ts";
 import { repeatWhenCancelled } from "./reference-answer.ts";
 import { deliveryAddressOf, draftCreateSchema, draftPatchSchema, invoiceQuerySchema, type invoiceSchema, type invoiceSummarySchema } from "./schemas.ts";
 
@@ -35,10 +45,21 @@ type ListRow = Awaited<ReturnType<typeof listInvoices>>[number];
 export const INVOICE_NOT_FOUND = "Rechnung nicht gefunden.";
 export const LOCKED = "Die Rechnung ist festgeschrieben und kann über die API nicht geändert oder gelöscht werden. Korrekturen gehen in Haben per Storno.";
 
+function installmentsOut({ agreedOn, faelligLautRechnung, stand }: RatenStand): Summary["installments"] {
+  const next = naechsteRate(stand);
+  return {
+    agreedOn,
+    invoiceDueDate: faelligLautRechnung,
+    count: stand.length,
+    next: next ? { number: next.nr, dueDate: next.dueDate, open: next.open } : null,
+  };
+}
+
 function summaryOut(row: ListRow, baseUrl: string): Summary {
   return {
     id: row.id,
     kind: row.kind,
+    documentType: row.documentType,
     status: row.status,
     listStatus: row.listStatus,
     number: row.number,
@@ -46,6 +67,7 @@ function summaryOut(row: ListRow, baseUrl: string): Summary {
     customer: row.customer,
     issueDate: row.issueDate,
     dueDate: row.dueDate,
+    installments: row.raten && installmentsOut(row.raten),
     net: row.net,
     gross: row.gross,
     paid: row.paid,
@@ -78,9 +100,7 @@ function invoiceOut(row: ListRow, invoice: Invoice, lines: InvoiceLine[], paymen
     note: invoice.note,
     propertyRetention: invoice.propertyRetention,
     attachmentsInEInvoice: invoice.attachmentsInEInvoice,
-    buyerOrderReference: invoice.buyerOrderReference,
-    sellerOrderReference: invoice.sellerOrderReference,
-    despatchAdviceReference: invoice.despatchAdviceReference,
+    ...referenzWerte(invoice),
     deliveryAddress: deliveryAddressOf(invoice),
     language: invoice.language,
     taxTreatment: invoice.taxTreatment,
@@ -90,6 +110,9 @@ function invoiceOut(row: ListRow, invoice: Invoice, lines: InvoiceLine[], paymen
     currency: invoice.currency,
     exchangeRate: invoice.exchangeRate,
     tax: invoice.tax,
+    variant: invoice.variant,
+    deducts: invoice.variant === "schluss" ? deductionIds(lines) : [],
+    discount: discountFromColumns(invoice.discountPercent, invoice.discountAmount),
     lines: lines.map(
       ({
         position,
@@ -101,11 +124,13 @@ function invoiceOut(row: ListRow, invoice: Invoice, lines: InvoiceLine[], paymen
         unitPrice,
         taxRate,
         net,
-        arbeitskosten,
         heading,
         textAfter,
         subtotalAfter,
         hidePrice,
+        deductionOf,
+        kaution,
+        ...kosten
       }) => ({
         position,
         description,
@@ -116,11 +141,13 @@ function invoiceOut(row: ListRow, invoice: Invoice, lines: InvoiceLine[], paymen
         unitPrice,
         taxRate,
         net,
-        arbeitskosten,
+        ...arbeitskostenFelder(kosten),
         heading,
         textAfter: textAfter ?? "",
         subtotalAfter,
         hidePrice,
+        deductionOf,
+        kaution: kaution ?? false,
       }),
     ),
     createdAt: invoice.createdAt.toISOString(),
@@ -168,7 +195,19 @@ export async function respondToReference(id: string, request: ApiRequest): Promi
 /** Unbekannter Kontakt als 422; ob er Kunde ist, prüft das Modul beim Schreiben */
 export async function contactProblem(contactId: string | null | undefined): Promise<ApiResult | null> {
   if (!contactId || (await getContact(contactId))) return null;
-  return fail("unprocessable", "Kontakt nicht gefunden. Erst über /kontakte anlegen.");
+  const message = "Kontakt nicht gefunden. Erst über /kontakte anlegen.";
+  return fail("unprocessable", message, { issues: [{ path: "contactId", message }] });
+}
+
+/**
+ * Prüft den Entwurf mit den Vorgaben wie der Editor. Passt allein der Gesamtrabatt nicht zu den Positionen (#3873), ist die
+ * Eingabe gültig, aber fachlich abgelehnt: 422 am Feld discount, auch wenn ein PATCH nur die Positionen nennt.
+ */
+function validateDraft(merged: Record<string, unknown>) {
+  const input = validate(draftSchema, merged);
+  if (!("failure" in input)) return input;
+  const issues = issuesOnlyAt(input.failure, ["discount"]);
+  return issues ? { failure: fail("unprocessable", `${issues.map((issue) => issue.message).join("; ")}.`, { issues }) } : input;
 }
 
 /** Skonto gibt es nur auf Rechnungen in Euro; ohne Angabe ist die Währung Euro */
@@ -205,13 +244,6 @@ async function lastschriftProblem(input: z.output<typeof draftSchema>): Promise<
   return null;
 }
 
-/** Vorgaben eines Kunden wie im Rechnungseditor (chooseContact): sein Format, mit Leitweg-ID XRechnung, und seine Sprache */
-function contactDefaults(contact: Contact | undefined): { format?: NonNullable<Contact["defaultFormat"]>; language?: Contact["language"] } {
-  if (!contact) return {};
-  const format = contact.defaultFormat ?? (contact.leitwegId ? "xrechnung-cii" : null);
-  return { ...(format ? { format } : {}), language: contact.language };
-}
-
 export async function listInvoicesHandler(request: ApiRequest): Promise<ApiResult> {
   const query = validate(invoiceQuerySchema, request.query);
   if ("failure" in query) return query.failure;
@@ -221,6 +253,7 @@ export async function listInvoicesHandler(request: ApiRequest): Promise<ApiResul
   const recurringId = query.data.recurringId?.toLowerCase();
   // Eine Referenz tragen nach einem Storno mehrere Rechnungen (#1315); gesucht ist die jüngste, unabhängig von den übrigen Filtern
   const latest = externalId ? await latestInvoiceIds(externalId) : null;
+  const zusammengefasst = new Set(recurringId ? await invoiceIdsMergedFrom(recurringId) : []);
   const rows = (await listInvoices(request.today)).filter(
     (row) =>
       (!status || row.status === status) &&
@@ -228,7 +261,7 @@ export async function listInvoicesHandler(request: ApiRequest): Promise<ApiResul
       (!contactId || row.contactId === contactId) &&
       (!externalSource || row.externalSource === externalSource) &&
       (!latest || latest.has(row.id)) &&
-      (!recurringId || row.recurringId === recurringId),
+      (!recurringId || row.recurringId === recurringId || zusammengefasst.has(row.id)),
   );
   return ok({ data: rows.slice(offset, offset + limit).map((row) => summaryOut(row, request.baseUrl)), total: rows.length, limit, offset });
 }
@@ -250,65 +283,109 @@ async function createInvoice(request: ApiRequest): Promise<ApiResult | null> {
   const problem = await contactProblem(shape.data.contactId);
   if (problem) return problem;
   const contact = shape.data.contactId ? (await getContact(shape.data.contactId))?.contact : undefined;
-  const { externalSource, externalId, ...fields } = request.body as Record<string, unknown>;
+  const { externalSource, externalId, ...fields } = withLowerCaseIds(request.body as Record<string, unknown>);
   const steuer = await kundenSteuer(contact, fields);
   const company = await loadCompany();
   // Zahlungsziel und Skonto ohne Angabe wie im Editor: vom Kunden, sonst aus den Firmendaten (#2585), das Skonto passend zu
   // einem gesendeten Zahlungsziel; in Fremdwährung und bei Lastschrift keins
   const zahlung = zahlungsVorgabe(company, contact, shape.data.paymentTermDays);
   if (!isEuro(fields.currency) || fields.paymentMethod === "lastschrift") zahlung.skonto = [];
-  const merged = { ...(await newDraftDefaults(request.today)), ...contactDefaults(contact), ...zahlung, ...steuer, ...fields };
-  const input = validate(draftSchema, merged);
+  const merged: Record<string, unknown> = {
+    ...(await newDraftDefaults(request.today, contact?.letterheadProfileId)),
+    ...contactDefaults(contact),
+    ...zahlung,
+    ...steuer,
+    ...fields,
+    lines: shape.data.lines,
+  };
+  // Vor der Prüfung: Der Gesamtrabatt rechnet je Steuersatz
+  if (steuer) merged.lines = mitFestemSatz(shape.data.lines, steuer.taxTreatment);
+  const input = validateDraft(merged);
   if ("failure" in input) return input.failure;
-  if (steuer) input.data.lines = mitFestemSatz(input.data.lines, input.data.taxTreatment);
+  const deductsProblem = deductsWithoutSchluss(input.data);
+  if (deductsProblem) return deductsProblem;
   const reference =
-    shape.data.externalSource && shape.data.externalId ? { externalSource: shape.data.externalSource, externalId: shape.data.externalId } : null;
+    request.reference ??
+    (shape.data.externalSource && shape.data.externalId ? { externalSource: shape.data.externalSource, externalId: shape.data.externalId } : null);
   const existing = reference && (await activeInvoiceByReference(reference));
   if (existing) return respondToReference(existing.id, request);
-  const directDebit = await lastschriftProblem(input.data);
-  if (directDebit) return directDebit;
-  const { invoice, created } = reference
-    ? await createDraftForReference(request.actor, input.data, reference)
-    : { invoice: await createDraft(request.actor, input.data), created: true };
+  // Erst nach der Referenz: Eine Wiederholung nennt Abschläge, die ihre Schlussrechnung inzwischen abzieht
+  const missing = input.data.variant === "schluss" && !("deducts" in fields) ? await missingDeducts(input.data.contactId) : null;
+  const problemBeforeWrite =
+    missing ?? (await replacedWithReference(input.data.replacesInvoiceId)) ?? (await returnedDeduction(input.data)) ?? (await lastschriftProblem(input.data));
+  if (problemBeforeWrite) return problemBeforeWrite;
+  const saved = await withFieldIssues(async () =>
+    reference
+      ? createDraftForReference(request.actor, input.data, reference, { checkDeductions: true })
+      : { invoice: await createDraft(request.actor, input.data, {}, { checkDeductions: true }), created: true },
+  );
+  if ("failure" in saved) return saved.failure;
+  const { invoice, created } = saved.data;
   return created ? respondCreated(invoice.id, request) : respondToReference(invoice.id, request);
 }
 
 /** Ändert nur die genannten Felder eines Entwurfs; lines ersetzt alle Positionen */
-export async function updateInvoiceHandler(request: ApiRequest): Promise<ApiResult> {
+export const updateInvoiceHandler = repeatWhenDraftChanged(updateInvoice);
+
+async function updateInvoice(request: ApiRequest): Promise<ApiResult | null> {
   const shape = validate(draftPatchSchema, request.body);
   if ("failure" in shape) return shape.failure;
-  const found = await getInvoice(request.params.id!);
-  if (!found) return notFound(INVOICE_NOT_FOUND);
+  const { version, result: found } = await withDraftVersion("rechnung", request.params.id!, () => getInvoice(request.params.id!));
+  if (!found || !version) return notFound(INVOICE_NOT_FOUND);
   const { invoice, lines } = found;
   if (invoice.status !== "draft") return fail("conflict", LOCKED);
-  if (invoice.kind !== "rechnung" || invoice.variant || (invoice.quoteId && !invoice.replacesInvoiceId) || invoice.orderConfirmationId) {
-    return fail(
-      "conflict",
-      "Storno, Korrektur, Abschlags- und Schlussrechnung sowie Rechnungen zu einem Angebot oder einer Auftragsbestätigung bitte in Haben bearbeiten.",
-    );
+  const mitLieferschein = lines.some((line) => line.deliveryNoteId !== null);
+  if (invoice.kind !== "rechnung" || (invoice.quoteId && !invoice.replacesInvoiceId) || invoice.orderConfirmationId || mitLieferschein) {
+    return fail("conflict", "Storno, Korrektur sowie Rechnungen zu einem Angebot, einer Auftragsbestätigung oder Lieferscheinen bitte in Haben bearbeiten.");
   }
-  const body = request.body as Record<string, unknown>;
-  const merged = { ...draftInputOf(invoice, lines), ...body, factoring: invoice.factoring };
+  const body = withLowerCaseIds(request.body as Record<string, unknown>);
+  const neuerKunde = "contactId" in body && body.contactId !== invoice.contactId;
+  const vomKunden = neuerKunde ? await vorgabenNachKundenwechsel("rechnung", invoice, body.contactId as string | null) : {};
+  const merged = {
+    ...draftInputOf(invoice, lines),
+    ...vomKunden,
+    ...body,
+    ...(shape.data.lines ? { lines: shape.data.lines } : {}),
+    factoring: invoice.factoring,
+  };
+  // Wird aus der Schlussrechnung etwas anderes, entfallen ihre Abzüge
+  if (!("deducts" in body) && merged.variant !== "schluss") merged.deducts = [];
   // Ein Ansprechpartner gehört zu genau einem Kunden (#424): Wechselt der Kunde, entfällt die Person, die jemand in Haben gewählt hat;
   // die API selbst setzt keine
   // Ebenso die Bankverbindung (#1887): Ohne Angabe gilt dann die Vorgabe des neuen Kunden (bankverbindungFuerEntwurf)
   // und das Markenprofil (#245, markenprofilFuerEntwurf)
-  if ("contactId" in body && body.contactId !== invoice.contactId)
-    Object.assign(merged, { contactPersonId: null, bankverbindungId: undefined, letterheadProfileId: undefined });
+  if (neuerKunde) Object.assign(merged, { contactPersonId: null, bankverbindungId: undefined, letterheadProfileId: undefined });
   // Das Mandat gehört zu einem Kunden: Wechselt er, gilt ohne Angabe wieder dessen einziges gültiges Mandat
-  if ("contactId" in body && body.contactId !== invoice.contactId && !("sepaMandateId" in body)) merged.sepaMandateId = null;
+  if (neuerKunde && !("sepaMandateId" in body)) merged.sepaMandateId = null;
+  // Ebenso die Antwort zum Privatkunden im EU-Ausland (#3656)
+  if (neuerKunde && !("taxDetails" in body)) merged.taxDetails = ohneEuKunde(invoice.taxDetails);
   // Ohne Angabe passt sich das Skonto an wie beim Anlegen, damit ein Client ohne Skonto Zahlungsziel und Währung ändern
   // kann: Fristen über das neue Zahlungsziel hinaus entfallen, in Fremdwährung und bei Lastschrift keins
   if (!("skonto" in body)) {
     merged.skonto =
       isEuro(merged.currency) && merged.paymentMethod !== "lastschrift" ? (merged.skonto ?? []).filter((s) => s.days <= Number(merged.paymentTermDays)) : [];
   }
-  const input = validate(draftSchema, merged);
+  const input = validateDraft(merged);
   if ("failure" in input) return input.failure;
-  const problem = (await contactProblem(input.data.contactId)) ?? (await lastschriftProblem(input.data));
+  const { contactId, variant, deducts } = input.data;
+  // Ohne Abzüge nur, wenn das schon so entschieden war: nicht, wenn erst dieser Aufruf Art oder Kunden setzt
+  const undecided = variant === "schluss" && deducts.length === 0 && (invoice.variant !== "schluss" || contactId !== invoice.contactId);
+  const problem =
+    deductsWithoutSchluss(input.data) ??
+    (await contactProblem(contactId)) ??
+    (undecided && !("deducts" in body) ? await missingDeducts(contactId) : null) ??
+    (body.replacesInvoiceId ? await replacedWithReference(input.data.replacesInvoiceId) : null) ??
+    (await returnedDeduction(input.data, lines)) ??
+    (await lastschriftProblem(input.data));
   if (problem) return problem;
-  await updateDraft(request.actor, invoice.id, input.data, undefined, "lines" in body ? "ersetzen" : "beibehalten");
-  return respondWith(invoice.id, request);
+  const saved = await withFieldIssues(() => updateDraft(request.actor, invoice.id, input.data, version, "lines" in body ? "ersetzen" : "beibehalten")).catch(
+    async (error: unknown) => {
+      if (await draftChangedSince("rechnung", invoice.id, version)) return null;
+      throw error;
+    },
+  );
+  if (!saved) return null;
+  return "failure" in saved ? saved.failure : respondWith(invoice.id, request);
 }
 
 export async function deleteInvoiceHandler(request: ApiRequest): Promise<ApiResult> {

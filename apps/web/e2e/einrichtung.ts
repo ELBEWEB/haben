@@ -2,8 +2,9 @@ import AxeBuilder from "@axe-core/playwright";
 import { type Browser, expect, type Locator, type Page } from "@playwright/test";
 import { footerAction } from "./pick-option.ts";
 import { day, USER, vorschauAnheften } from "./daten.ts";
+import { kombinationen } from "./nacht.ts";
 import { bezeichnungFeld } from "./positionen.ts";
-import { aufgeklappt, gehe, warteAufHydrierung, warteAufSeite } from "./warten.ts";
+import { aufgeklappt, ganzNachUnten, gehe, warteAufHydrierung, warteAufSeite } from "./warten.ts";
 
 /**
  * Was die Durchläufe app.spec.ts, rechnungen.spec.ts und belege-steuern.spec.ts gemeinsam brauchen (e2e/durchlaeufe.ts):
@@ -354,16 +355,13 @@ export async function axeVerstoesse(page: Page, rules?: string[], bereich?: stri
  * Aktionsleiste am Handy liegt, meldet axe als zu kleines Ziel (target-size), je nach Lage ein anderes.
  */
 export async function ohneAxeVerstoesse(page: Page, paths: string[], { unten = false }: { unten?: boolean } = {}): Promise<void> {
-  const rollen = async () => {
-    if (unten) await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-  };
   for (const path of paths) {
     await page.setViewportSize(DESKTOP);
     await gehe(page, path);
-    await rollen();
+    if (unten) await ganzNachUnten(page);
     expect.soft(await axeVerstoesse(page), `Desktop ${path}`).toEqual([]);
     await page.setViewportSize(HANDY_AXE);
-    await rollen();
+    if (unten) await ganzNachUnten(page);
     expect.soft(await axeVerstoesse(page), `Handy ${path}`).toEqual([]);
     await page.setViewportSize(HANDY_BREITE);
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
@@ -372,9 +370,13 @@ export async function ohneAxeVerstoesse(page: Page, paths: string[], { unten = f
   await page.setViewportSize(DESKTOP);
 }
 
-/** Farbkontraste in den übrigen Themes wie die THEME_PAGES in barrierefreiheit.spec.ts, für Seiten, deren Daten hier entstehen */
+/**
+ * Farbkontraste in den übrigen Themes wie die THEME_PAGES in barrierefreiheit.spec.ts, für Seiten, deren Daten hier entstehen.
+ * Im Pull Request nur dunkel, nachts alle (nacht.ts): Die Farben unterscheiden sich nur in den Tokens, die prüft
+ * src/lib/theme-kontrast.test.ts
+ */
 export async function kontrasteInThemes(page: Page, paths: string[]): Promise<void> {
-  for (const theme of THEMES) {
+  for (const theme of kombinationen(THEMES, (t) => t === "wald:dunkel")) {
     await page.evaluate((t) => {
       const [farbe, modus = "hell"] = t.split(":");
       localStorage.setItem("haben-theme", farbe!);

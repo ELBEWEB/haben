@@ -1,5 +1,16 @@
-import { fixedRate, type KontaktSteuer, kontaktSteuerFelder, mitFestemSatz, type OutgoingTaxDetails, type TaxTreatment, zahlungsVorgabe } from "@haben/core";
+import {
+  belegartWorte,
+  fixedRate,
+  type InvoiceDocumentType,
+  type KontaktSteuer,
+  kontaktSteuerFelder,
+  mitFestemSatz,
+  type OutgoingTaxDetails,
+  type TaxTreatment,
+  zahlungsVorgabe,
+} from "@haben/core";
 import type { DeliveryAddress } from "@haben/dokumente";
+import { type KontaktReferenzen, type KontaktReferenzQuelle, kontaktReferenzen } from "./referenzen.ts";
 import type { DraftInput } from "../server/modules/rechnungen/index.ts";
 
 /** Zahlungsziel aus einem Formularfeld, einschließlich sofortiger Fälligkeit bei ausdrücklich eingetragener Null. */
@@ -33,9 +44,10 @@ export const FORMAT_OPTIONEN: { value: InvoiceFormat; label: string; closedLabel
 export const KIND_TITLE = { rechnung: "Rechnung", storno: "Stornorechnung", korrektur: "Rechnungskorrektur", angebot: "Angebot" } as const;
 export const VARIANT_TITLE = { abschlag: "Abschlagsrechnung", schluss: "Schlussrechnung" } as const;
 
-/** Überschrift einer Rechnung: Abschlags- und Schlussrechnung heißen so, sonst nach Art */
-export function invoiceTitle(kind: keyof typeof KIND_TITLE, variant?: keyof typeof VARIANT_TITLE | null): string {
-  return kind === "rechnung" && variant ? VARIANT_TITLE[variant] : KIND_TITLE[kind];
+/** Überschrift einer Rechnung: Abschlags- und Schlussrechnung und die erhaltene Gutschrift (#3744) heißen so, sonst nach Art */
+export function invoiceTitle(kind: keyof typeof KIND_TITLE, variant?: keyof typeof VARIANT_TITLE | null, documentType?: InvoiceDocumentType | null): string {
+  if (kind !== "rechnung") return KIND_TITLE[kind];
+  return variant ? VARIANT_TITLE[variant] : belegartWorte(documentType).wort;
 }
 
 /** Ansprechpartner eines Kunden, wie der Entwurf sie zur Auswahl hat (ContactPersonOption) */
@@ -47,7 +59,7 @@ interface DraftPerson {
 }
 
 /**
- * Welcher Ansprechpartner im neuen Entwurf von Rechnung und Angebot gleich ausgewählt ist: der Standard des Kunden (#3880),
+ * Welcher Ansprechpartner im neuen Entwurf von Rechnung und Angebot und beim Wählen des Kunden in einer Vorlage gleich ausgewählt ist: der Standard des Kunden (#3880),
  * ohne ihn der einzige aktive (#1335), sonst leer. Mit „Keiner“ lässt er sich abwählen.
  */
 export function vorgewaehlterAnsprechpartner(persons: readonly DraftPerson[], contactId: string): string {
@@ -56,7 +68,7 @@ export function vorgewaehlterAnsprechpartner(persons: readonly DraftPerson[], co
   return person?.id ?? "";
 }
 
-interface DraftContact<S, L> {
+interface DraftContact<S, L> extends KontaktReferenzQuelle {
   id: string;
   isCustomer: boolean;
   defaultFormat: InvoiceFormat | null;
@@ -108,7 +120,7 @@ export function lieferVorgabe(saved: DraftContact<unknown, unknown>["lieferansch
 /**
  * Neuer Entwurf für einen Kunden (Kontaktseite, #1557; Schlussrechnung) mit seinen Vorgaben wie beim Wählen im Editor
  * (chooseContact in use-invoice-editor-figures.ts): Format (mit Leitweg-ID XRechnung), Sprache, Zahlungsziel und Skonto
- * (zahlungsVorgabe, #2585), der Ansprechpartner (vorgewaehlterAnsprechpartner), das bevorzugte Zahlungskonto (#1887), das Markenprofil (#245), die Lieferanschrift aus der Vorgabe (#913), die Umsatzsteuer (kontaktSteuerFelder, #2512). null, wenn der Kontakt fehlt (archiviert, unbekannt) oder kein Kunde ist.
+ * (zahlungsVorgabe, #2585), der Ansprechpartner (vorgewaehlterAnsprechpartner), das bevorzugte Zahlungskonto (#1887), das Markenprofil (#245), die Lieferanschrift aus der Vorgabe (#913), Bestellung und Vertrag (#688), die Umsatzsteuer (kontaktSteuerFelder, #2512). null, wenn der Kontakt fehlt (archiviert, unbekannt) oder kein Kunde ist.
  */
 export function customerDraft<S extends { days: number }, L, D extends { format: InvoiceFormat; paymentTermDays: number }>(
   draft: D,
@@ -130,7 +142,8 @@ export function customerDraft<S extends { days: number }, L, D extends { format:
       bankverbindungId: string | null;
       letterheadProfileId: string | null;
       deliveryAddress: DeliveryAddress | null;
-    } & Partial<NonNullable<ReturnType<typeof kontaktSteuerFelder>>>)
+    } & KontaktReferenzen &
+      Partial<NonNullable<ReturnType<typeof kontaktSteuerFelder>>>)
   | null {
   const contact = contacts.find((c) => c.id === contactId && c.isCustomer);
   if (!contact) return null;
@@ -146,6 +159,7 @@ export function customerDraft<S extends { days: number }, L, D extends { format:
     // Das Profil gibt es immer: Mit ihm gelöscht, steht am Kontakt null (#245)
     letterheadProfileId: contact.letterheadProfileId ?? null,
     deliveryAddress: lieferVorgabe(contact.lieferanschriften),
+    ...kontaktReferenzen(contact),
     ...steuerNachKunde(draft, contact, kleinunternehmer),
   };
 }

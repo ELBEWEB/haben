@@ -1,5 +1,6 @@
 import {
   amountError,
+  belegartWorte,
   fixedRate,
   formatEuro,
   kleinunternehmerNachWechsel,
@@ -11,6 +12,7 @@ import {
 import { useRouter } from "@tanstack/react-router";
 import { useId, useState } from "react";
 import type { UmsatzgrenzeBestaetigung } from "../lib/kleinunternehmer.ts";
+import { euFrage } from "../lib/eu-kunde.ts";
 import { fehlerFelder } from "../lib/format.ts";
 import { useSubmitCheck } from "../lib/use-submit-check.ts";
 import { adoptForeignInvoiceFn, type readForeignInvoice } from "../server/functions/fremdrechnung.ts";
@@ -28,8 +30,8 @@ import { UmsatzgrenzeDialog } from "./UmsatzgrenzeDialog.tsx";
 
 type Read = Awaited<ReturnType<typeof readForeignInvoice>>;
 
-/** Absenden an den Server; meldet er die Umsatzgrenze, wartet die Rechnung auf die Bestätigung (`pending`) */
-function useAdopt(file: File, postfach?: string, onAdopted?: () => void) {
+/** Absenden an den Server; meldet er die Umsatzgrenze, wartet die Rechnung auf die Bestätigung (`pending`). `wort`: ihre Belegart in der Meldung */
+function useAdopt(file: File, wort: string, postfach?: string, onAdopted?: () => void) {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -60,7 +62,7 @@ function useAdopt(file: File, postfach?: string, onAdopted?: () => void) {
       }
       await router.navigate({ to: "/rechnungen/$id", params: { id: result.id } });
     } catch (e) {
-      const message = e instanceof Error ? e.message : "Die Rechnung konnte nicht übernommen werden.";
+      const message = e instanceof Error ? e.message : `Die ${wort} konnte nicht übernommen werden.`;
       (fehlerFelder(e).includes("contactId") ? setKundeFehler : setError)(message);
       setBusy(false);
     }
@@ -97,10 +99,13 @@ function centZeilen(rows: TaxRow[]): { rate: number; net: number; tax: number }[
   return taxes.map((t) => ({ rate: t.rate, net: t.net!, tax: t.tax! }));
 }
 
-/** Leistungsort nur bei einer Auslandsleistung (#1392), dazu der Verkauf aus dem Anlagevermögen (#2873); ohne beides null */
-function steuerDetails(treatment: TaxTreatment, foreignPlace: OutgoingTaxDetails["foreignPlace"], assetDisposal: boolean): OutgoingTaxDetails | null {
+/**
+ * Leistungsort nur bei einer Auslandsleistung (#1392), dazu der Verkauf aus dem Anlagevermögen (#2873) und die Antwort zum
+ * Privatkunden im EU-Ausland (#3656); ohne alles null
+ */
+function steuerDetails({ treatment, foreignPlace, assetDisposal, euConsumer }: Omit<ReturnType<typeof useSteuer>, "rows">): OutgoingTaxDetails | null {
   const ort = FOREIGN.has(treatment) ? foreignPlace : null;
-  return ort || assetDisposal ? { ...EMPTY_DETAILS, foreignPlace: ort, assetDisposal } : null;
+  return ort || assetDisposal || euConsumer ? { ...EMPTY_DETAILS, foreignPlace: ort, assetDisposal, ...(euConsumer ? { euConsumer } : {}) } : null;
 }
 
 /** Steuerbehandlung, Leistungsort und Beträge, als Eigenschaften von `TaxSection` */
@@ -111,6 +116,7 @@ function useSteuer(read: Read) {
   /** Nur der Leistungsort einer Auslandsleistung; null = ungeklärt, nie aus der Kundenanschrift vorbelegt */
   const [foreignPlace, setForeignPlace] = useState<OutgoingTaxDetails["foreignPlace"]>(null);
   const [assetDisposal, setAssetDisposal] = useState(p.assetDisposal);
+  const [euConsumer, setEuConsumer] = useState<OutgoingTaxDetails["euConsumer"]>(p.euConsumer);
   const [rows, setRows] = useState<TaxRow[]>(() => startZeilen(p.taxes, treatment));
   function onTreatment(value: TaxTreatment) {
     setTreatment(value);
@@ -126,11 +132,42 @@ function useSteuer(read: Read) {
     onForeignPlace: setForeignPlace,
     assetDisposal,
     onAssetDisposal: setAssetDisposal,
+    euConsumer,
+    onEuConsumer: setEuConsumer,
     exemptionReason,
     onExemptionReason: setExemptionReason,
     rows,
     onRows: setRows,
   };
+}
+
+type SteuerProps = { read: Read; basics: Basics; steuer: ReturnType<typeof useSteuer>; kunde: Read["customers"][number] | undefined };
+
+/** Frage nach Privatkunde und Art der Leistung bei einem Kunden im EU-Ausland (#3656), als Eigenschaft von `TaxSection` */
+function euKundeFrage({ read, basics, steuer, kunde }: SteuerProps) {
+  // Eine Gutschrift stellt nur ein Unternehmen oder eine juristische Person aus (§ 14 Abs. 2 Satz 5 UStG)
+  if (basics.art === "gutschrift") return undefined;
+  const frage = euFrage({
+    treatment: steuer.treatment,
+    details: steuerDetails(steuer),
+    kunde: kunde?.land ? { land: kunde.land, plz: kunde.plz, vatTerritory: kunde.vatTerritory } : null,
+    kleinunternehmer: read.kleinunternehmer,
+    kleinunternehmerAmLeistungstag: kuAmLeistungstag(read, basics),
+  });
+  return frage ? { land: frage.land, antwort: steuer.euConsumer, onAntwort: steuer.onEuConsumer } : undefined;
+}
+
+function Umsatzsteuer(props: SteuerProps) {
+  const { read, basics, steuer } = props;
+  return (
+    <TaxSection
+      {...steuer}
+      art={basics.art}
+      euKunde={euKundeFrage(props)}
+      kleinunternehmer={read.kleinunternehmer}
+      kleinunternehmerAmLeistungstag={kuAmLeistungstag(read, basics)}
+    />
+  );
 }
 
 type Taxes = NonNullable<ReturnType<typeof centZeilen>>;
@@ -145,7 +182,7 @@ function rechnungsPayload(basics: Basics, contactId: string, steuer: ReturnType<
     contactId,
     taxTreatment: steuer.treatment,
     exemptionReason: steuer.exemptionReason,
-    taxDetails: steuerDetails(steuer.treatment, steuer.foreignPlace, steuer.assetDisposal),
+    taxDetails: steuerDetails(steuer),
     serviceFrom: basics.serviceFrom || null,
     serviceTo: basics.serviceTo || null,
     taxes,
@@ -178,8 +215,10 @@ export function ForeignInvoiceForm({
   onClose: () => void;
 }) {
   const p = read.proposal;
-  const { error, setError, busy, kundeFehler, setKundeFehler, pending, setPending, adopt } = useAdopt(file, postfach, onAdopted);
   const [basics, setBasics] = useState<Basics>(() => basicsOf(p));
+  const { art } = basics;
+  const { wort } = belegartWorte(art);
+  const { error, setError, busy, kundeFehler, setKundeFehler, pending, setPending, adopt } = useAdopt(file, wort, postfach, onAdopted);
   const [customers, setCustomers] = useState(read.customers);
   const [contactId, setContactId] = useState(p.contactId ?? "");
   /** Offener Dialog „Neuer Kunde“ mit dem vorgetragenen Namen; null = geschlossen */
@@ -195,11 +234,12 @@ export function ForeignInvoiceForm({
   const pruefung = useSubmitCheck({ kunde: contactId ? null : KUNDE_FEHLT }, { feldregeln: true });
   /** Die geprüften Angaben, solange die Rückfrage offen ist */
   const [frage, setFrage] = useState<{ payload: object; gross: number } | null>(null);
-  const belegart = basics.art === "gutschrift" ? "Gutschrift" : "Rechnung";
-  const kunde = customers.find((c) => c.id === contactId)?.name ?? "";
+  const kunde = customers.find((c) => c.id === contactId);
 
   /** Aus der Liste oder dem Dialog „Neuer Kunde“: Die Meldung des Servers gilt dem alten */
   function waehleKunde(id: string) {
+    // Die Antwort zum Privatkunden gilt dem bisherigen Kunden; die der REST-API gilt dem Käufer, bis hier ein Kunde feststeht
+    if (contactId && id !== contactId) steuer.onEuConsumer(undefined);
     setContactId(id);
     setKundeFehler(null);
   }
@@ -220,10 +260,11 @@ export function ForeignInvoiceForm({
 
   return (
     <>
-      <form ref={pruefung.form} noValidate onSubmit={submit} aria-label="Angaben zur Rechnung" style={{ display: "flex", flexDirection: "column" }}>
+      <form ref={pruefung.form} noValidate onSubmit={submit} aria-label={`Angaben zur ${wort}`} style={{ display: "flex", flexDirection: "column" }}>
         <FormMessages warnings={p.warnings} error={error} />
         <BasicsSection value={basics} onChange={setBasics} />
         <CustomerSection
+          art={art}
           proposal={p}
           customers={customers}
           contactId={contactId}
@@ -237,8 +278,8 @@ export function ForeignInvoiceForm({
             setKontaktStand((n) => n + 1);
           }}
         />
-        <TaxSection {...steuer} kleinunternehmer={read.kleinunternehmer} kleinunternehmerAmLeistungstag={kuAmLeistungstag(read, basics)} />
-        <ForeignInvoiceCostCenters kostenstellen={read.kostenstellen} value={kosten} onChange={setKosten} />
+        <Umsatzsteuer read={read} basics={basics} steuer={steuer} kunde={kunde} />
+        <ForeignInvoiceCostCenters art={art} kostenstellen={read.kostenstellen} value={kosten} onChange={setKosten} />
         <ForeignInvoiceReferences value={referenzen} onChange={setReferenzen} />
         <ForeignBookingPreview
           file={file}
@@ -263,11 +304,11 @@ export function ForeignInvoiceForm({
       />
       <UebernahmeRueckfrage
         open={frage !== null}
-        title={`${belegart} ${basics.number} übernehmen?`}
+        title={`${wort} ${basics.number} übernehmen?`}
         confirmLabel="Übernehmen"
         facts={[
           { label: "Nummer", value: basics.number },
-          { label: "Kunde", value: kunde },
+          { label: "Kunde", value: kunde?.name ?? "" },
           ...(zuordnung ? [{ label: "Kostenstellen", value: zuordnung }] : []),
           { label: "Betrag", value: formatEuro(frage?.gross ?? 0), strong: true },
         ]}
@@ -278,6 +319,7 @@ export function ForeignInvoiceForm({
         <UmsatzgrenzeDialog
           warnung={pending.warning}
           action="übernehmen"
+          art={art}
           onClose={() => setPending(null)}
           onConfirm={() => void adopt({ ...pending.payload, bestaetigt: pending.warning })}
         >
@@ -293,10 +335,11 @@ type Basics = { number: string; issueDate: string; dueDate: string; serviceFrom:
 function BasicsSection({ value, onChange }: { value: Basics; onChange: (value: Basics) => void }) {
   const set = (patch: Partial<Basics>) => onChange({ ...value, ...patch });
   const gutschrift = value.art === "gutschrift";
+  const { wort, nummer, datum } = belegartWorte(value.art);
   const hintId = useId();
   return (
     <section className="form-section" aria-labelledby="fremdrechnung-basis">
-      <h3 id="fremdrechnung-basis">{gutschrift ? "Gutschrift" : "Rechnung"}</h3>
+      <h3 id="fremdrechnung-basis">{wort}</h3>
       <div className="checkbox-hinted">
         <label className="checkbox">
           {/* Kein Pflichtfeld: Die E-Rechnung vom Typ 389 setzt den Haken selbst */}
@@ -313,18 +356,14 @@ function BasicsSection({ value, onChange }: { value: Basics; onChange: (value: B
         </span>
       </div>
       <div className="form-grid">
-        <Field label={gutschrift ? "Nummer der Gutschrift" : "Rechnungsnummer"}>
-          {(control) => <input {...control} value={value.number} onChange={(e) => set({ number: e.target.value })} required />}
-        </Field>
-        <Field label={gutschrift ? "Gutschriftdatum" : "Rechnungsdatum"}>
-          {(control) => <DatumFeld {...control} value={value.issueDate} onChange={(wert) => set({ issueDate: wert })} required />}
-        </Field>
+        <Field label={nummer}>{(control) => <input {...control} value={value.number} onChange={(e) => set({ number: e.target.value })} required />}</Field>
+        <Field label={datum}>{(control) => <DatumFeld {...control} value={value.issueDate} onChange={(wert) => set({ issueDate: wert })} required />}</Field>
         <Field label="Fällig am" hint={gutschrift ? "Nur wenn die Gutschrift ein Zahlungsziel nennt; sonst leer lassen" : undefined}>
           {(control) => <DatumFeld {...control} value={value.dueDate} onChange={(wert) => set({ dueDate: wert })} required={!gutschrift} />}
         </Field>
         <Field
           label="Leistung von"
-          hint="Bei Zahlung vor der Leistung immer eintragen. Bei Soll-Versteuerung auch, wenn Leistung und Rechnung in verschiedene Monate fallen."
+          hint={`Bei Zahlung vor der Leistung immer eintragen. Bei Soll-Versteuerung auch, wenn Leistung und ${wort} in verschiedene Monate fallen.`}
         >
           {(control) => <DatumFeld {...control} value={value.serviceFrom} onChange={(wert) => set({ serviceFrom: wert })} />}
         </Field>

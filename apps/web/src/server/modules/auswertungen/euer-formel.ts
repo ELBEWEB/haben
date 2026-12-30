@@ -3,6 +3,8 @@ import {
   ASSET_ACCOUNTS,
   datevFormelKonto,
   istEuerEinnahme,
+  istOffenerPostenKonto,
+  kumulierteWirkungen,
   zahlungsStand,
   type Cents,
   type EuerLineKey,
@@ -12,8 +14,9 @@ import {
 } from "@haben/core";
 import { and, eq, gte, inArray, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
+import { belegZahlungsHistorie } from "./euer-belegzahlungen.ts";
 import { imEuerJahr } from "./euer-jahreswechsel.ts";
-import { buchungen, offenerPosten, ohneVorgetrageneUst, type Buchung } from "./euer-journal-buchungen.ts";
+import { buchungen, istImportVortrag, offenerPosten, ohneVorgetrageneUst, type Buchung } from "./euer-journal-buchungen.ts";
 import { belegNebenbuecher, belegTeilzahlung, type BelegNebenbuch } from "./euer-journal-nebenbuch.ts";
 import { belegKategorieSql } from "../../db/beleg-kategorie.ts";
 
@@ -39,11 +42,15 @@ const ohneEroeffnung = (where: SQL | undefined) => and(where, ne(schema.journalE
  * § 13b (#2181, SKR03 1725 / SKR04 3865) wie die Umsatzsteuer § 13b, auf die sie umgebucht wird. Bei Rechnungen und Belegen außerdem: der
  * Saldenvortrag einer aus Lexoffice übernommenen Rechnung bzw. eines Belegs (er steht für Erlös bzw. Aufwand, der erst mit
  * der Zahlung zufließt bzw. abfließt) und das GWG-Konto, auf das die Kategorie „Hardware“ bucht (bei einer Anlage ist es
- * Anlagevermögen, Herkunft „anlage“).
+ * Anlagevermögen, Herkunft „anlage“). Nicht dazu gehört eine Forderung bzw. Verbindlichkeit, die ein übernommenes Journal
+ * vorträgt: Sie ist der Anfangsbestand, erst ihre Zahlung verändert ihn. Eigene Eröffnungen fehlen schon in den Buchungen.
  */
 function zaehlt(b: Buchung, account: string, anlagen: ReadonlySet<string>): boolean {
   const kr = b.kontenrahmen;
+  if (istImportVortrag(b) && istOffenerPostenKonto(kr, account)) return false;
   if (datevFormelKonto(kr, account) || account === ACCOUNTS[kr].vorsteuerNochNichtAbziehbar || account === ACCOUNTS[kr].ustRcNochNichtEntstanden) return true;
+  // Nachlass eines Dritten auf Hardware (#1895): Er mindert den Aufwand auf demselben Konto; auf eine Anlage bucht Haben ihn nicht
+  if (b.sourceType === "ausbuchung") return account === ASSET_ACCOUNTS[kr].gwg;
   if (b.sourceType !== "invoice" && b.sourceType !== "document") return false;
   if (account === ACCOUNTS[kr].saldenvortrag) return true;
   return b.sourceType === "document" && account === ASSET_ACCOUNTS[kr].gwg && !anlagen.has(b.sourceId);
@@ -57,13 +64,27 @@ interface Posten {
 
 /**
  * Was einen offenen Posten ausgleicht: eine Zahlung, Ausbuchung oder Bareinnahme nach ihrer Buchung oder eine Verrechnung
- * zweier Belege (#274), die ohne Buchung auskommt. `betrag` trägt das Vorzeichen wie die Buchung bzw. die gespeicherte
- * Zeile: negativ beim Beleg, positiv bei der Gutschrift. Ausgeglichen ist damit `-betrag`, gerundet wie eine Zahlung.
+ * eines Belegs (#274, #1908) nach ihrer Zeile in `document_settlements`. `betrag` trägt das Vorzeichen wie die Buchung bzw.
+ * die gespeicherte Zeile: negativ beim Beleg, positiv bei der Gutschrift. Ausgeglichen ist damit `-betrag`, gerundet wie
+ * eine Zahlung.
  */
 interface Ausgleich {
   id: string;
   datum: string;
   betrag: Cents;
+  /** Aufgehobener Ausgleich eines Belegs; er nimmt genau dessen Anteil zurück, wie in der EÜR */
+  reversesId: string | null;
+}
+
+/** Was eine Zahlung nicht als Ausgabe oder Vorsteuer wirkt: der private Teil bzw. der nicht wirkende Rest */
+function ohneAusgabe(jahr: number, beleg: BelegNebenbuch, bezahlt: Cents, id?: string): Cents {
+  const wirkung = belegTeilzahlung(jahr, beleg, bezahlt, undefined, id);
+  // Eine Einnahme (§ 13b: privater Teil der Steuer in Zeile 17) mindert die Wirkung
+  const ausgabe = (Object.entries(wirkung.zeilen) as [EuerLineKey, Cents | undefined][]).reduce(
+    (x, [key, v]) => x + (istEuerEinnahme(key) ? -(v ?? 0) : (v ?? 0)),
+    wirkung.bewirtungNichtAbziehbar + wirkung.geschenkeNichtAbziehbar,
+  );
+  return bezahlt - ausgabe;
 }
 
 /** Noch offener Anteil der Zeilen außerhalb der Formel, über alle offenen Posten bis zum Stichtag (einschließlich) */
@@ -90,24 +111,21 @@ function offenerAnteil(
     if (gesamt === 0 || ausserhalbVerteilt === 0) continue;
     // Was davon schon gebucht ist; im Voraus bezahlt noch nichts
     const ausserhalb = bis.length > 0 ? ausserhalbVerteilt : 0;
-    const ausgeglichen = zahlungen.reduce((s, v) => s + v.betrag, 0);
-    let bezahlt: Cents;
-    if (p.beleg) {
-      // Was eine Zahlung nicht als Ausgabe oder Vorsteuer wirkt, ist der private Teil bzw. der nicht wirkende Rest; eine
-      // Einnahme (§ 13b: privater Teil der Steuer in Zeile 17) mindert die Wirkung
-      bezahlt = zahlungen.reduce((s, { betrag, id }) => {
-        const wirkung = belegTeilzahlung(kalenderjahr(stichtag), p.beleg!, -betrag, undefined, id);
-        const ausgabe =
-          (Object.entries(wirkung.zeilen) as [EuerLineKey, Cents | undefined][]).reduce((x, [key, v]) => x + (istEuerEinnahme(key) ? -(v ?? 0) : (v ?? 0)), 0) +
-          wirkung.bewirtungNichtAbziehbar +
-          wirkung.geschenkeNichtAbziehbar;
-        return s + (-betrag - ausgabe);
-      }, 0);
-    } else {
-      // Gerundet wie die Zahlung (zahlungsStand); bei Rechnungen der Stand nach allen Zahlungen bis zum Stichtag
-      const stand = zahlungsStand(kr, zeilen, gesamt, ausgeglichen);
-      bezahlt = zeilen.reduce((s, z, i) => (z.ausserhalb ? s + stand[i]! : s), 0);
-    }
+    // Der Anteil außerhalb der Formel, wenn `betrag` ausgeglichen ist, gerundet wie in der EÜR
+    const stand = (betrag: Cents): Cents =>
+      p.beleg
+        ? ohneAusgabe(kalenderjahr(stichtag), p.beleg, -betrag)
+        : zahlungsStand(kr, zeilen, gesamt, betrag).reduce((s, anteil, i) => (zeilen[i]!.ausserhalb ? s + anteil : s), 0);
+    const kumuliert = kumulierteWirkungen(
+      zahlungen.map((z) => ({ id: z.id, paid: z.betrag, reversesId: z.reversesId })),
+      stand,
+      0,
+      (x, y, vorzeichen) => x + vorzeichen * y,
+    );
+    const bezahlt = zahlungen.reduce(
+      (s, z) => s + (p.beleg?.effects?.has(z.id) ? ohneAusgabe(kalenderjahr(stichtag), p.beleg, -z.betrag, z.id) : kumuliert.get(z.id)!),
+      0,
+    );
     summe += ausserhalb - bezahlt;
   }
   return summe;
@@ -174,10 +192,14 @@ export async function gewinnNachDatevFormel(year: number, nichtAbziehbar: Cents,
     }
   }
   // Zahlungen, Ausbuchungen und Bareinnahmen auf diese Posten
-  const ausgleiche = new Map<string, Ausgleich[]>();
-  const ausgleich = (key: string, a: Ausgleich) => ausgleiche.set(key, [...(ausgleiche.get(key) ?? []), a]);
   const rechnungen = ursprung.filter((b) => b.sourceType === "invoice").map((b) => b.sourceId);
   const belege = ursprung.filter((b) => b.sourceType === "document").map((b) => b.sourceId);
+  // Reihenfolge und Aufhebungen der Zahlungen eines Belegs wie in der EÜR; Skonto, Kasse und #2147 stehen nicht darin
+  const historie = await belegZahlungsHistorie(q, belege);
+  const inHistorie = new Map([...historie.values()].flat().map((z, rang) => [z.id, { rang, reversesId: z.reversesId }]));
+  const ausgleiche = new Map<string, Ausgleich[]>();
+  const ausgleich = (key: string, a: Omit<Ausgleich, "reversesId">) =>
+    ausgleiche.set(key, [...(ausgleiche.get(key) ?? []), { ...a, reversesId: inHistorie.get(a.id)?.reversesId ?? null }]);
   const quelle = new Map<string, string>();
   for (const t of [schema.allocations, schema.writeOffs, schema.cashEntries] as const) {
     const where = [...(rechnungen.length > 0 ? [inArray(t.invoiceId, rechnungen)] : []), ...(belege.length > 0 ? [inArray(t.documentId, belege)] : [])];
@@ -211,8 +233,8 @@ export async function gewinnNachDatevFormel(year: number, nichtAbziehbar: Cents,
         betrag: -b.zeilen.filter((z) => offenerPosten(b.kontenrahmen, z)).reduce((s, z) => s + z.debit - z.credit, 0),
       });
   }
-  // Verrechnungen zweier Belege (#274): jede Zeile der Tabelle gleicht den einen Beleg aus, ohne Buchung. Das Vorzeichen
-  // bringt sie auf die richtige Seite; eine aufgehobene Verrechnung ist eine Gegenzeile mit umgekehrtem Betrag.
+  // Verrechnungen mit einem Beleg (#274) oder einer Aufladung (#1908): jede Zeile der Tabelle gleicht ihren Beleg aus. Das
+  // Vorzeichen bringt sie auf die richtige Seite; eine aufgehobene Verrechnung ist eine Gegenzeile mit umgekehrtem Betrag.
   if (belege.length > 0) {
     const s = schema.documentSettlements;
     for (const r of await q
@@ -221,10 +243,9 @@ export async function gewinnNachDatevFormel(year: number, nichtAbziehbar: Cents,
       .where(and(inArray(s.documentId, belege), lte(s.date, ende))))
       ausgleich(`document|${r.documentId}`, { id: r.id, datum: r.date, betrag: r.amount });
   }
-  const nebenbuch = await belegNebenbuecher(
-    q,
-    [...posten.keys()].flatMap((key) => (key.startsWith("document|") ? [key.slice(9)] : [])),
-  );
+  const rang = (a: Ausgleich) => inHistorie.get(a.id)?.rang ?? inHistorie.size;
+  for (const liste of ausgleiche.values()) liste.sort((a, b) => a.datum.localeCompare(b.datum) || rang(a) - rang(b));
+  const nebenbuch = await belegNebenbuecher(q, belege, historie);
   for (const [key, p] of posten) if (key.startsWith("document|")) p.beleg = nebenbuch.get(key.slice(9));
   const datum = await daten(
     q,

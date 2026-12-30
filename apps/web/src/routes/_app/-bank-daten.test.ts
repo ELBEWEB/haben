@@ -11,10 +11,12 @@ import {
   naechsteSchritte,
   naechstenOffenenZiel,
   nextOpenAfter,
+  sprungZiel,
   offenText,
   type Posten,
   restAngebot,
   umsatzGrenzeText,
+  mitVorgemerkten,
   umsatzZaehler,
   zuordnungText,
 } from "./-bank-daten.ts";
@@ -50,6 +52,20 @@ describe("Eingang über dem offenen Betrag einer Rechnung (#2333)", () => {
 
   it("nicht, wenn das Konto keine Überzahlung anbietet (privates Konto)", () => {
     expect(restAngebot(rechnung(), zahlung(14_280), { ueberzahlung: false }).ueberzahlung).toBe(0);
+  });
+});
+
+describe("Rest einer Zahlung auf einen Beleg (#1895)", () => {
+  const beleg = (open: number) => ({ ...rechnung(), type: "document", open }) as Posten;
+
+  it("bietet erhaltenes Skonto und den Nachlass eines Dritten an", () => {
+    const angebot = restAngebot(beleg(-31_900), zahlung(-29_400), geschaeft);
+    expect([angebot.rest, angebot.restKinds]).toEqual([-2_500, ["skontoErhalten", "nachlassDritter"]]);
+  });
+
+  it("nicht bei genauer Zahlung und nicht bei der Erstattung einer Gutschrift", () => {
+    expect(restAngebot(beleg(-31_900), zahlung(-31_900), geschaeft).restKinds).toEqual([]);
+    expect(restAngebot(beleg(11_900), zahlung(10_000), geschaeft).restKinds).toEqual([]);
   });
 });
 
@@ -264,6 +280,11 @@ describe("Filterleiste der Umsatzliste (#1974)", () => {
     expect(umsatzZaehler(vorschlag, 260)).toBe("500 von 1.021 Umsätzen");
   });
 
+  it("nennt vorgemerkte Umsätze eigens, damit eine Suche mit nur vorgemerktem Treffer nicht leer klingt (#1394)", () => {
+    expect(mitVorgemerkten("0 von 9 Umsätzen", 1)).toBe("0 von 9 Umsätzen, 1 vorgemerkt");
+    expect(mitVorgemerkten("9 Umsätze", 0)).toBe("9 Umsätze");
+  });
+
   it("nennt unter der Liste die ersten Umsätze, mit nachgeladenen Partnern die gezeigten und warum es mehr als Zeilen sind (#2248)", () => {
     expect(umsatzGrenzeText(500, { treffer: 1021, partner: false })).toBe(
       "Angezeigt sind die ersten 500 von 1.021 Umsätzen. Suche und Filter finden auch die übrigen.",
@@ -311,5 +332,32 @@ describe("hatMarktplatzKonto", () => {
   it("ohne Marktplatz gibt es nichts zu fragen", () => {
     expect(hatMarktplatzKonto(konten, "paypal", null)).toBe(false);
     expect(hatMarktplatzKonto(konten, "ebay", undefined)).toBe(false);
+  });
+});
+
+describe("J und K (#1631)", () => {
+  const liste = [{ id: "a" }, { id: "b" }, { id: "p" }, { id: "z" }];
+
+  it("springen vom gewählten Umsatz aus und an den Enden nicht weiter", () => {
+    expect(sprungZiel(liste, 1, 1, "")).toBe("p");
+    expect(sprungZiel(liste, 1, -1, "")).toBe("a");
+    expect(sprungZiel(liste, 3, 1, "")).toBeUndefined();
+    expect(sprungZiel(liste, 0, -1, "")).toBeUndefined();
+  });
+
+  it("gehen von der Zeile mit Fokus aus, wenn sie nicht die gewählte ist: Nach dem Buchen liegt der nächste Vorschlag woanders", () => {
+    // Im Filter „Alle“ bleibt der gebuchte Umsatz in der Liste; dazwischen liegt einer ohne Vorschlag
+    expect(sprungZiel(liste, 0, 1, "tx-p")).toBe("p");
+    // Nach dem letzten geht es vorn weiter
+    expect(sprungZiel(liste, 3, 1, "tx-a")).toBe("a");
+    expect(sprungZiel(liste, 1, 1, "tx-b")).toBe("p");
+  });
+
+  it("gehen von der Zeile mit Fokus aus, wenn der gewählte Umsatz nach dem Buchen fehlt: J wählt sie selbst", () => {
+    expect(sprungZiel(liste, -1, 1, "tx-p")).toBe("p");
+    expect(sprungZiel(liste, -1, -1, "tx-p")).toBe("b");
+    // Ohne Fokus in der Liste wie bisher von vorn
+    expect(sprungZiel(liste, -1, 1, "")).toBe("a");
+    expect(sprungZiel(liste, -1, -1, "")).toBeUndefined();
   });
 });

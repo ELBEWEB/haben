@@ -24,7 +24,7 @@ describe.skipIf(!testDatabaseUrl)("DATEV-Export: Sammelkreditor für Belege ohne
   let ledger: typeof import("../buchhaltung/ledger.ts");
   let sql: postgres.Sql;
   const actor = "test-user";
-  const inhaber = { id: actor, role: "inhaber" as const };
+  const inhaber = { id: actor, role: "inhaber" as const, festhalten: true };
   const steuerberatung = { id: "steuerberatung-user", role: "steuerberatung" as const };
   const ANFANG_2026 = new Date(2026, 0, 1);
   const HERBST_2026 = new Date(2026, 9, 4);
@@ -336,6 +336,10 @@ describe.skipIf(!testDatabaseUrl)("DATEV-Export: Sammelkreditor für Belege ohne
     // Früherer Stand: 70002 stand an der Druckerei, bevor sie 70004 bekam
     const druckerei = await contacts.createContact(actor, lieferant("Druckerei Nord KG", { kreditorNr: 70002 }));
     await contacts.updateContact(actor, druckerei.id, lieferant("Druckerei Nord KG", { kreditorNr: 70004 }));
+    // Gelöscht (#3830): 70005 stand an einem Kontakt, den es nicht mehr gibt
+    const geloescht = await contacts.createContact(actor, lieferant("Kartonage West GmbH", { kreditorNr: 70005 }));
+    const { deleteContact } = await import("../stammdaten/index.ts");
+    await deleteContact(actor, geloescht.id);
     // Freigehalten für einen gelöschten Kontakt aus einem Umzug
     await sql`insert into reserved_ledger_accounts (role, number, source, partner_name) values ('kreditor', 70006, 'sevdesk', 'Alte Firma KG')`;
     // Buchung aus einem Belegimport direkt auf einen Kreditor (#2777)
@@ -360,6 +364,7 @@ describe.skipIf(!testDatabaseUrl)("DATEV-Export: Sammelkreditor für Belege ohne
       );
     expect(await fehler(70001)).toEqual(["Kreditor 70001 gehört in Haben schon zu „Papierwerk Süd AG“.", ["sammelkreditor"]]);
     expect(await fehler(70002)).toEqual(["Kreditor 70002 gehört in Haben schon zu „Druckerei Nord KG“.", ["sammelkreditor"]]);
+    expect(await fehler(70005)).toEqual(["Kreditor 70005 stand in Haben schon an dem gelöschten Kontakt „Kartonage West GmbH“.", ["sammelkreditor"]]);
     expect(await fehler(70006)).toEqual([
       "Kreditor 70006 gehört in Haben schon zu dem gelöschten Kontakt „Alte Firma KG“ aus sevDesk (freigehalten).",
       ["sammelkreditor"],

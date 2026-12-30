@@ -1,16 +1,21 @@
-import { vividIban } from "@haben/import";
+import { vividIban, vividZugangAbgelehnt } from "@haben/import";
 import { desc, eq } from "drizzle-orm";
 import { z } from "zod";
+import { abrufLaeuft, SCHON_IM_ABRUF } from "./abruf-sperre.ts";
 import { accountForIban } from "./accounts.ts";
 import { BankError } from "./bank-error.ts";
 import { zustimmungenBeenden } from "./eb-verbindungen.ts";
-import { accountFetchFrom, fremdwaehrung, kontenUebernehmen, neuAngelegt } from "./konto-uebernahme.ts";
+import { kontenOhneAbruf } from "./konto-stilllegen.ts";
+import { accountFetchFrom, ersterAbruf, fremdwaehrung, kontenUebernehmen, neuAngelegt, verbindungenSperren } from "./konto-uebernahme.ts";
 import { type VividErgebnis, vividAbrufen, vividClientFor } from "./vivid-abruf.ts";
+import { uebernommeneVormerkungenLoeschen, verwaisteVormerkungenLoeschen } from "./vormerkungen.ts";
 import { encrypt } from "../../crypto.ts";
 import { withActor } from "../../db/actor.ts";
 import { db, schema } from "../../db/index.ts";
 import type { BankConnectionAccount } from "../../db/schema.ts";
+import { fehlertext } from "../../fehlertext.ts";
 import { today as todayInGermany } from "../../today.ts";
+import { vividSchluesselFehler } from "../../../lib/vivid-schluessel.ts";
 
 /*
  * Kontoabruf über die Vivid Business API (#1393), Verbinden: Schlüssel prüfen, Konten über die IBAN zuordnen, Schlüssel
@@ -21,10 +26,8 @@ export const vividVerbindenSchema = z.object({
   apiKey: z
     .string()
     .trim()
-    .min(1, "Der API-Schlüssel fehlt.")
     .max(500)
-    // Vivid: „Send the key … exactly as issued, with nothing in front of it“
-    .refine((k) => !/^bearer\s/i.test(k) && !/\s/.test(k), "Den API-Schlüssel ohne „Bearer“ und ohne Leerzeichen eintragen."),
+    .refine((k) => vividSchluesselFehler(k) === null, { error: (issue) => vividSchluesselFehler(String(issue.input)) ?? undefined }),
   /** Erster Abruf neuer Konten ab diesem Tag; fehlt = ab Jahresbeginn */
   fetchFrom: z.iso.date().nullish(),
 });
@@ -47,7 +50,9 @@ export async function vividVerbinden(actor: string, input: z.input<typeof vividV
     // und der erste Abruf scheiterte. Die Rechte gelten je Schlüssel, ein Konto reicht
     if (konten[0]) await api.transactions(konten[0].id);
   } catch (error) {
-    throw new BankError(`Vivid hat den Schlüssel nicht angenommen: ${error instanceof Error ? error.message : String(error)}`);
+    // Nur eine Ablehnung liegt am Schlüssel und steht im Dialog an seinem Feld, ein Ausfall von Vivid nicht
+    if (vividZugangAbgelehnt(error)) throw new BankError(`Vivid hat den Schlüssel nicht angenommen: ${fehlertext(error)}`, { felder: ["apiKey"] });
+    throw new BankError(`Haben konnte den Schlüssel nicht prüfen: ${fehlertext(error)}`);
   }
   const euro = konten.filter((k) => (k.currency || "EUR") === "EUR");
   const fremd = konten.filter((k) => (k.currency || "EUR") !== "EUR").map((k) => k.currency!);
@@ -63,18 +68,15 @@ export async function vividVerbinden(actor: string, input: z.input<typeof vividV
     );
   }
   const neu: string[] = [];
-  const { id, beenden } = await withActor(actor, async (tx) => {
-    const vorherige = [
-      ...(await tx.select({ accounts: schema.vividConnections.accounts }).from(schema.vividConnections)),
-      ...(await tx.select({ accounts: schema.fintsConnections.accounts }).from(schema.fintsConnections)),
-      ...(await tx.select({ accounts: schema.bankConnections.accounts }).from(schema.bankConnections)),
-    ].flatMap((c) => c.accounts);
+  const { id, beenden, einleitung } = await withActor(actor, async (tx) => {
+    await verbindungenSperren(tx);
+    // Nur frühere Vivid-Verbindungen: Enable Banking und FinTS schreiben andere Tage und Zwecke
+    const vorherige = (await tx.select({ accounts: schema.vividConnections.accounts }).from(schema.vividConnections)).flatMap((c) => c.accounts);
     const accounts: BankConnectionAccount[] = [];
     for (const { konto, iban } of abrufbar) {
       const [bekannt] = await tx.select({ id: schema.bankAccounts.id }).from(schema.bankAccounts).where(eq(schema.bankAccounts.iban, iban));
       const bankAccount = await accountForIban(tx, iban, `Vivid${konto.name ? ` ${konto.name}` : ""} …${iban.slice(-4)}`.slice(0, 100));
       if (!bekannt) neu.push(bankAccount.name);
-      // Abrufstand nur aus einer früheren Vivid-Verbindung: Enable Banking und FinTS schreiben andere Tage und Zwecke
       const vorher = vorherige.find((a) => a.bankAccountId === bankAccount.id && a.uid === konto.id);
       accounts.push({
         uid: konto.id,
@@ -90,10 +92,19 @@ export async function vividVerbinden(actor: string, input: z.input<typeof vividV
       .insert(schema.vividConnections)
       .values({ ciphertext: encrypt(Buffer.from(data.apiKey, "utf8")), accounts })
       .returning({ id: schema.vividConnections.id });
-    return { id: row!.id, beenden };
+    await uebernommeneVormerkungenLoeschen(tx, accounts, vorherige);
+    const abgeloest = accounts.some((a) => vorherige.some((v) => v.bankAccountId === a.bankAccountId));
+    return { id: row!.id, beenden, einleitung: abgeloest ? "Vivid-Zugang geändert" : "Vivid verbunden" };
   });
   await zustimmungenBeenden(beenden);
-  const ergebnis = await vividAbrufen(actor, id, now, "Vivid verbunden");
+  const ergebnis = abrufLaeuft(id)
+    ? { ok: true, meldung: `${einleitung}. ${SCHON_IM_ABRUF}`, hinweise: [], neu: 0 }
+    : await ersterAbruf(
+        schema.vividConnections,
+        id,
+        () => vividAbrufen(actor, id, now, einleitung),
+        (e) => e.ok,
+      );
   const ohneIban = euro.length - abrufbar.length;
   return {
     ...ergebnis,
@@ -119,14 +130,12 @@ export async function listVividConnections() {
     })
     .from(schema.vividConnections)
     .orderBy(desc(schema.vividConnections.createdAt));
-  const known = await db
-    .select({ id: schema.bankAccounts.id, name: schema.bankAccounts.name, excludedAt: schema.bankAccounts.excludedAt })
-    .from(schema.bankAccounts);
+  const known = await db.select({ id: schema.bankAccounts.id, name: schema.bankAccounts.name }).from(schema.bankAccounts);
   const names = new Map(known.map((a) => [a.id, a.name]));
-  const excluded = new Set(known.filter((a) => a.excludedAt).map((a) => a.id));
+  const ohneAbruf = await kontenOhneAbruf();
   return rows.map((r) => ({
     ...r,
-    accounts: r.accounts.map((a) => ({ ...a, name: names.get(a.bankAccountId) ?? a.name, excluded: excluded.has(a.bankAccountId) })),
+    accounts: r.accounts.map((a) => ({ ...a, name: names.get(a.bankAccountId) ?? a.name, ohneAbruf: ohneAbruf.has(a.bankAccountId) })),
     lastSyncAt: r.lastSyncAt?.toISOString() ?? null,
     createdAt: r.createdAt.toISOString(),
   }));
@@ -134,8 +143,9 @@ export async function listVividConnections() {
 
 /** Trennt eine Vivid-Verbindung: Der Schlüssel wird gelöscht, die Umsätze bleiben. In Vivid gilt er weiter, bis man ihn dort löscht. */
 export async function removeVividConnection(actor: string, id: string): Promise<void> {
-  const [row] = await withActor(actor, (tx) =>
-    tx.delete(schema.vividConnections).where(eq(schema.vividConnections.id, id)).returning({ id: schema.vividConnections.id }),
-  );
-  if (!row) throw new BankError("Verbindung nicht gefunden.");
+  await withActor(actor, async (tx) => {
+    const [row] = await tx.delete(schema.vividConnections).where(eq(schema.vividConnections.id, id)).returning({ id: schema.vividConnections.id });
+    if (!row) throw new BankError("Verbindung nicht gefunden.");
+    await verwaisteVormerkungenLoeschen(tx);
+  });
 }

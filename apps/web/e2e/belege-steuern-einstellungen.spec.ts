@@ -3,8 +3,6 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
-import AxeBuilder from "@axe-core/playwright";
-import { MONTHS } from "@haben/core";
 import { expect, type Page, test } from "@playwright/test";
 import { testClient } from "../src/server/test-db-client.ts";
 import { currentYear, YEAR } from "./daten.ts";
@@ -14,27 +12,24 @@ import {
   axeVerstoesse,
   bankVerbinden,
   bestaetigen,
-  faktenZeigen,
   kontoVerbinden,
   durchlaufSeite,
   kontrasteInThemes,
   neuenLieferantenOeffnen,
   ohneAxeVerstoesse,
   randImDialog,
-  searchCombobox,
-  trefferliste,
 } from "./einrichtung.ts";
-import { LAPTOP } from "./kopfzeile.ts";
-import { pickOption } from "./pick-option.ts";
 import { abzugEinspielen } from "./abzug.ts";
 import { andererWeg, offenePunkte, vermerkDialog, vermerkKarte } from "./elster-senden.ts";
-import { aufgeklappt, gehe, warteAufHydrierung } from "./warten.ts";
+import { sitzungAuffrischen } from "./frische-sitzung.ts";
+import { aufgeklappt, fokusAuf, gehe, warteAufHydrierung } from "./warten.ts";
 
 /**
  * Abschnitt von belege-steuern (#1742) mit eigenem Server und eigener Datenbank, parallel zu den anderen Abschnitten:
  * Finanzamt, Einstellungen ohne eigene Daten (Cache-Header, Änderungsprotokoll, Versionen,
- * Postfach, Kontoabruf), Fristen, Pauschalen, Monatsauswahl und Jahreserklärung. Beginnt mit dem Abzug nach Einrichtung
- * und Steuerdaten in belege-steuern.spec.ts (e2e/abzug.ts).
+ * Postfach, Kontoabruf), Fristen und Jahreserklärung; Pauschalen und Monatsauswahl stehen in
+ * belege-steuern-pauschalen.spec.ts. Beginnt mit dem Abzug nach Einrichtung und Steuerdaten in belege-steuern.spec.ts
+ * (e2e/abzug.ts).
  */
 
 const DURCHLAUF = "belege-steuern-einstellungen" satisfies Durchlauf;
@@ -73,33 +68,33 @@ async function enableBankingAttrappe(): Promise<Server> {
   return server;
 }
 
-test("Seiten nur von derselben Origin einbettbar", async () => {
-  // Clickjacking-Schutz kommt von der App selbst, damit der Proxy SAMEORIGIN statt DENY setzen kann
+test("Antwort-Header: nur von derselben Origin einbettbar, Seiten und Server-Funktionen nie in geteilte Caches, public/ neu validieren", async () => {
   const html = await page.request.get("/rechnungen");
-  expect(html.headers()["content-type"]).toContain("text/html");
-  expect(html.headers()["content-security-policy"]).toBe("frame-ancestors 'self'");
-  expect(html.headers()["x-frame-options"]).toBeUndefined();
-});
-
-test("Cache-Header: Seiten und Server-Funktionen nie in geteilte Caches, Dateien aus public/ neu validieren", async () => {
-  const html = await page.request.get("/rechnungen");
-  expect(html.headers()["cache-control"]).toBe("private, no-store");
-  const serverFn = page.waitForResponse((r) => new URL(r.url()).pathname.startsWith("/_serverFn/") && r.request().method() === "GET");
-  await go("/rechnungen");
-  await page.getByRole("navigation", { name: "Hauptnavigation" }).getByRole("link", { name: "Belege", exact: true }).click();
-  expect((await serverFn).headers()["cache-control"]).toBe("private, no-store");
-  // Nur der gebaute Server: Im Entwicklungsserver liefert Vite public/ und die Assets aus, ohne die routeRules von Nitro
-  if (!process.env.E2E_SERVER_COMMAND) return;
-  for (const datei of ["/sw.js", "/manifest.webmanifest", "/favicon.svg", "/icon-192.png", "/fastbill-belege.js"]) {
-    expect((await page.request.get(datei)).headers()["cache-control"], datei).toBe("no-cache");
-  }
-  const skript = new URL(
-    await page
-      .locator('script[src^="/assets/"], link[href^="/assets/"]')
-      .first()
-      .evaluate((e) => (e as HTMLScriptElement).src || (e as HTMLLinkElement).href),
-  );
-  expect((await page.request.get(skript.pathname)).headers()["cache-control"]).toBe("public, max-age=31536000, immutable");
+  await test.step("Seiten nur von derselben Origin einbettbar", async () => {
+    // Clickjacking-Schutz kommt von der App selbst, damit der Proxy SAMEORIGIN statt DENY setzen kann
+    expect(html.headers()["content-type"]).toContain("text/html");
+    expect(html.headers()["content-security-policy"]).toBe("frame-ancestors 'self'");
+    expect(html.headers()["x-frame-options"]).toBeUndefined();
+  });
+  await test.step("Cache-Header: Seiten und Server-Funktionen nie in geteilte Caches, Dateien aus public/ neu validieren", async () => {
+    expect(html.headers()["cache-control"]).toBe("private, no-store");
+    const serverFn = page.waitForResponse((r) => new URL(r.url()).pathname.startsWith("/_serverFn/") && r.request().method() === "GET");
+    await go("/rechnungen");
+    await page.getByRole("navigation", { name: "Hauptnavigation" }).getByRole("link", { name: "Belege", exact: true }).click();
+    expect((await serverFn).headers()["cache-control"]).toBe("private, no-store");
+    // Nur der gebaute Server: Im Entwicklungsserver liefert Vite public/ und die Assets aus, ohne die routeRules von Nitro
+    if (!process.env.E2E_SERVER_COMMAND) return;
+    for (const datei of ["/sw.js", "/manifest.webmanifest", "/favicon.svg", "/icon-192.png", "/fastbill-belege.js"]) {
+      expect((await page.request.get(datei)).headers()["cache-control"], datei).toBe("no-cache");
+    }
+    const skript = new URL(
+      await page
+        .locator('script[src^="/assets/"], link[href^="/assets/"]')
+        .first()
+        .evaluate((e) => (e as HTMLScriptElement).src || (e as HTMLLinkElement).href),
+    );
+    expect((await page.request.get(skript.pathname)).headers()["cache-control"]).toBe("public, max-age=31536000, immutable");
+  });
 });
 
 // Prüfwert-Mails vor #2116 verlinken ?bereich=export; von dort führt ein Link in den neuen Bereich
@@ -135,52 +130,50 @@ test("Die Liste der Bereiche rollt zum per Link geöffneten Bereich (#2116)", as
   }
 });
 
-test("Änderungsprotokoll: Kette prüfen, Prüfwert vergleichen", async () => {
+test("Prüfung und Betrieb: Kette und Prüfwert, installierte und eingesetzte Versionen (#1239, #841)", async () => {
   await go("/einstellungen?bereich=betrieb");
-  const card = page.getByRole("region", { name: "Änderungsprotokoll prüfen" });
-  const pruefwert = (await card.locator("code").textContent())!;
-  expect(pruefwert).toMatch(/^Nr\. \d+ · [0-9a-f]{64}$/);
-  await card.getByRole("button", { name: "Kette prüfen" }).click();
-  await expect(card.getByRole("status")).toContainText("Kette, Siegel und Sperren sind unverändert");
-  const field = card.getByLabel("Prüfwert aus Mail oder Jahresarchiv");
-  await field.fill(pruefwert);
-  await card.getByRole("button", { name: "Vergleichen" }).click();
-  await expect(card.getByRole("status")).toContainText("stimmt und die Kette ist bis dorthin lückenlos");
-  await field.fill(pruefwert.slice(0, -1) + (pruefwert.endsWith("0") ? "1" : "0"));
-  await card.getByRole("button", { name: "Vergleichen" }).click();
-  await expect(card.getByRole("alert")).toContainText("stimmt nicht");
-});
-
-test("Version: installierte Version ohne Fehlermeldung, Update-Anleitung verlinkt (#1239)", async () => {
-  await go("/einstellungen?bereich=betrieb");
-  const card = page.getByRole("region", { name: "Version", exact: true });
-  await expect(card).toBeVisible();
-  await expect(card).toContainText(/Installiert: v\d+\.\d+\.\d+/);
-  await expect(card.getByRole("alert")).toHaveCount(0);
-  // Die Karte enthält seit #2116 auch die eingesetzten Versionen mit „Versionshinweise (vX.Y.Z)“ je Zeile
-  const installiert = card.locator("p", { hasText: "Installiert:" });
-  await expect(installiert.getByRole("link", { name: "Versionshinweise" })).toHaveAttribute(
-    "href",
-    /^https:\/\/github\.com\/Speicherstadt\/haben\/releases\/tag\/v\d+\.\d+\.\d+/,
-  );
-  await card.getByText("So aktualisierst du").click();
-  await expect(card.getByRole("link", { name: "Docker Compose und Podman Quadlets" })).toHaveAttribute(
-    "href",
-    "https://haben.app/installation-backup.html#updates",
-  );
-});
-
-test("Eingesetzte Versionen: Verlauf und Versionshinweise anzeigen (#841)", async () => {
-  await go("/einstellungen?bereich=betrieb");
-  const card = page.getByRole("region", { name: "Eingesetzte Versionen" });
-  await expect(card).toBeVisible();
-  const rows = card.locator("tbody tr");
-  await expect(rows).toHaveCount(1);
-  await expect(rows.first()).toContainText(/v\d+\.\d+\.\d+/);
-  await expect(rows.first().getByRole("link", { name: /Versionshinweise/ })).toHaveAttribute(
-    "href",
-    /^https:\/\/github\.com\/Speicherstadt\/haben\/releases\/tag\/v\d+\.\d+\.\d+/,
-  );
+  await test.step("Änderungsprotokoll: Kette prüfen, Prüfwert vergleichen", async () => {
+    const card = page.getByRole("region", { name: "Änderungsprotokoll prüfen" });
+    const pruefwert = (await card.locator("code").textContent())!;
+    expect(pruefwert).toMatch(/^Nr\. \d+ · [0-9a-f]{64}$/);
+    await card.getByRole("button", { name: "Kette prüfen" }).click();
+    await expect(card.getByRole("status")).toContainText("Kette, Siegel und Sperren sind unverändert");
+    const field = card.getByLabel("Prüfwert aus Mail oder Jahresarchiv");
+    await field.fill(pruefwert);
+    await card.getByRole("button", { name: "Vergleichen" }).click();
+    await expect(card.getByRole("status")).toContainText("stimmt und die Kette ist bis dorthin lückenlos");
+    await field.fill(pruefwert.slice(0, -1) + (pruefwert.endsWith("0") ? "1" : "0"));
+    await card.getByRole("button", { name: "Vergleichen" }).click();
+    await expect(card.getByRole("alert")).toContainText("stimmt nicht");
+  });
+  await test.step("Version: installierte Version ohne Fehlermeldung, Update-Anleitung verlinkt (#1239)", async () => {
+    const card = page.getByRole("region", { name: "Version", exact: true });
+    await expect(card).toBeVisible();
+    await expect(card).toContainText(/Installiert: v\d+\.\d+\.\d+/);
+    await expect(card.getByRole("alert")).toHaveCount(0);
+    // Die Karte enthält seit #2116 auch die eingesetzten Versionen mit „Versionshinweise (vX.Y.Z)“ je Zeile
+    const installiert = card.locator("p", { hasText: "Installiert:" });
+    await expect(installiert.getByRole("link", { name: "Versionshinweise" })).toHaveAttribute(
+      "href",
+      /^https:\/\/github\.com\/Speicherstadt\/haben\/releases\/tag\/v\d+\.\d+\.\d+/,
+    );
+    await card.getByText("So aktualisierst du").click();
+    await expect(card.getByRole("link", { name: "Docker Compose und Podman Quadlets" })).toHaveAttribute(
+      "href",
+      "https://haben.app/installation-updates.html#updates",
+    );
+  });
+  await test.step("Eingesetzte Versionen: Verlauf und Versionshinweise anzeigen (#841)", async () => {
+    const card = page.getByRole("region", { name: "Eingesetzte Versionen" });
+    await expect(card).toBeVisible();
+    const rows = card.locator("tbody tr");
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText(/v\d+\.\d+\.\d+/);
+    await expect(rows.first().getByRole("link", { name: /Versionshinweise/ })).toHaveAttribute(
+      "href",
+      /^https:\/\/github\.com\/Speicherstadt\/haben\/releases\/tag\/v\d+\.\d+\.\d+/,
+    );
+  });
 });
 
 test("Datenbankzugriff: tatsächliche Verbindungsrollen anzeigen, weitergehende Rechte als Warnhinweis (#619, #2116)", async () => {
@@ -316,6 +309,53 @@ test("Belege per E-Mail: Postfach einrichten, Fehler beim Abruf sichtbar", async
   await go("/belege");
   await expect(page.getByText(/Belege per E-Mail: Anhänge an belege@mustermann\.example \(Ordner Belege\)/)).toBeVisible();
   await expect(page.getByText("Belege per E-Mail: Server nicht erreichbar.")).toBeVisible();
+});
+
+test("Belege per E-Mail: übersprungene Anhänge stehen auf der Belegseite, bis man sie abhakt (#4424)", async () => {
+  await go("/belege");
+  const karte = page.getByRole("region", { name: "Nicht übernommene Anhänge aus E-Mails" });
+  await expect(karte).toHaveCount(0);
+
+  // Die Mails mit beschädigtem PDF sind älter als zwölf fehlerfreie
+  const sql = testClient(databaseUrlFuer(DURCHLAUF));
+  try {
+    await sql`insert into inbox_messages (message_id, sender, subject, skipped, created_at) values
+      ('<e2e-1@lieferant.example>', 'Lieferant <rechnung@lieferant.example>', 'Ihre Rechnung 4711', array['Rechnung-4711.pdf: Die Datei ist beschädigt oder kein echtes PDF oder Bild. Erlaubt sind PDF, JPEG, PNG, WebP, HEIC und E-Rechnungs-XML.'], now() - interval '2 days'),
+      ('<e2e-2@lieferant.example>', 'rechnung@funknetz.example', 'Rechnung Dezember', array['Rechnung.docx: Erlaubt sind PDF, JPEG, PNG, WebP, HEIC und E-Rechnungs-XML.'], now() - interval '1 day')`;
+    await sql`insert into inbox_messages (message_id, sender, subject, duplicates) select '<e2e-gut-' || n || '@lieferant.example>', 'a@lieferant.example', 'Gut ' || n, 1 from generate_series(1, 12) n`;
+  } finally {
+    await sql.end();
+  }
+
+  await go("/belege");
+  await expect(karte.getByText("2 Mails", { exact: true })).toBeVisible();
+  await expect(karte).toContainText("Ihre Rechnung 4711");
+  await expect(karte).toContainText("von Lieferant <rechnung@lieferant.example>");
+  await expect(karte).toContainText("Rechnung-4711.pdf: Die Datei ist beschädigt");
+  await ohneAxeVerstoesse(page, ["/belege"]);
+
+  await karte.locator(".history-row", { hasText: "Rechnung Dezember" }).getByRole("button", { name: "Abhaken" }).click();
+  await expect(page.getByText("Mail abgehakt.")).toBeFocused();
+  await expect(karte.getByText("1 Mail", { exact: true })).toBeVisible();
+
+  // Das Protokoll in den Einstellungen: beide noch da, blätterbar und gefiltert
+  await karte.getByRole("link", { name: "Abgerufene Mails" }).click();
+  const protokoll = page.getByRole("region", { name: "Abgerufene Mails" });
+  await expect(protokoll.getByRole("listitem")).toHaveCount(2);
+  await expect(protokoll).toContainText("Rechnung Dezember");
+  await expect(protokoll.getByRole("link", { name: "Mit Übersprungenem" })).toHaveAttribute("aria-current", "page");
+  await protokoll.getByRole("link", { name: "Alle" }).click();
+  await expect(protokoll.getByRole("listitem")).toHaveCount(10);
+  await expect(protokoll.getByRole("link", { name: "Alle" })).toHaveAttribute("aria-current", "page");
+  await protokoll.getByRole("button", { name: "Mehr anzeigen" }).click();
+  await expect(protokoll.getByRole("listitem")).toHaveCount(14);
+  await expect(protokoll.getByRole("button", { name: "Mehr anzeigen" })).toHaveCount(0);
+  // Der Knopf ist weg: Der Fokus steht auf der ersten nachgeladenen Mail
+  await expect(protokoll.getByRole("listitem").nth(10)).toBeFocused();
+
+  await go("/belege");
+  await karte.getByRole("button", { name: "Abhaken" }).click();
+  await expect(karte).toHaveCount(0);
 });
 
 test("Belege per E-Mail: Microsoft 365 braucht zuerst den Versand über Microsoft 365", async () => {
@@ -503,6 +543,7 @@ test("Fristen und Kalender-Abo", async () => {
   const einrichten = page.getByRole("button", { name: "Kalender-Abo einrichten" });
   const verwalten = page.getByRole("button", { name: "Kalender-Abo", exact: true });
   const abo = page.getByRole("dialog", { name: "Erinnerungen im Kalender" });
+  await sitzungAuffrischen(DURCHLAUF);
   await einrichten.click();
   await expect(abo.getByLabel("Abo-Link")).toBeFocused();
   expect(await axeVerstoesse(page), "Kalender-Abo mit neuem Link").toEqual([]);
@@ -546,18 +587,32 @@ test("Fristen und Kalender-Abo", async () => {
   expect((await page.request.get(zweiterLink)).status()).toBe(404);
 });
 
-test("Keine Einkommensteuer-Vorauszahlungen: das Kästchen nimmt nur deren Hinweise aus den Fristen (#1240)", async () => {
-  /** Alle Fristen aufklappen und die Titel der Einkommensteuer-Vorauszahlungen und Voranmeldungen zählen */
+test("Keine Vorauszahlungen: jedes Kästchen nimmt nur die Hinweise seiner Steuer aus den Fristen (#1240, #4380)", async () => {
+  /** Alle Fristen aufklappen und die Titel der Vorauszahlungen je Steuer und der Voranmeldungen zählen */
   const zaehlen = async () => {
     await go("/fristen");
     await alleFristenZeigen(page);
     return {
       vorauszahlungen: await page.getByRole("link", { name: /^Einkommensteuer-Vorauszahlung \d\/\d{4}$/ }).count(),
+      gewerbesteuer: await page.getByRole("link", { name: /^Gewerbesteuer-Vorauszahlung \d\/\d{4}$/ }).count(),
       voranmeldungen: await page.getByRole("link", { name: /^UStVA/ }).count(),
     };
   };
+  /** Gewerbesteuer zahlt nur ein Gewerbebetrieb; gibt die bisherige Einkunftsart zurück */
+  const einkunftsartSetzen = async (wert: string) => {
+    await go("/einstellungen");
+    const firma = page.getByRole("form", { name: "Firmendaten" });
+    const bisher = await firma.getByLabel("Einkunftsart").inputValue();
+    await firma.getByLabel("Einkunftsart").selectOption(wert);
+    await firma.getByRole("button", { name: "Speichern" }).click();
+    await expect(page.getByText("Firmendaten gespeichert.")).toBeVisible();
+    return bisher;
+  };
+  expect((await zaehlen()).gewerbesteuer).toBe(0);
+  const einkunftsart = await einkunftsartSetzen("gewerbe");
   const vorher = await zaehlen();
   expect(vorher.vorauszahlungen).toBeGreaterThan(0);
+  expect(vorher.gewerbesteuer).toBeGreaterThan(0);
   expect(vorher.voranmeldungen).toBeGreaterThan(0);
 
   await go("/einstellungen?bereich=persoenlich");
@@ -571,245 +626,24 @@ test("Keine Einkommensteuer-Vorauszahlungen: das Kästchen nimmt nur deren Hinwe
 
   await go("/einstellungen?bereich=persoenlich");
   await expect(kaestchen).toBeChecked();
-  expect(await zaehlen()).toEqual({ vorauszahlungen: 0, voranmeldungen: vorher.voranmeldungen });
+  expect(await zaehlen()).toEqual({ ...vorher, vorauszahlungen: 0 });
+
+  await go("/einstellungen?bereich=persoenlich");
+  const gewerbesteuer = taxpayer.getByRole("checkbox", { name: "Keine Gewerbesteuer-Vorauszahlungen festgesetzt" });
+  await expect(gewerbesteuer).toHaveAccessibleDescription(/nur eine Erinnerung/);
+  await gewerbesteuer.check();
+  await taxpayer.getByRole("button", { name: "Speichern" }).click();
+  await expect(taxpayer.getByRole("status")).toBeVisible();
+  expect(await zaehlen()).toEqual({ ...vorher, vorauszahlungen: 0, gewerbesteuer: 0 });
 
   // Abgewählt sind die Hinweise wieder da, für die folgenden Tests wie vorher
   await go("/einstellungen?bereich=persoenlich");
   await kaestchen.uncheck();
+  await gewerbesteuer.uncheck();
   await taxpayer.getByRole("button", { name: "Speichern" }).click();
   await expect(taxpayer.getByRole("status")).toBeVisible();
   expect(await zaehlen()).toEqual(vorher);
-});
-
-test("Pauschalen: Homeoffice, Fahrt, Verpflegung und Storno", async () => {
-  await go("/pauschalen");
-  await expect(page.getByRole("heading", { name: /^Pauschalen \d{4}$/, level: 1 })).toBeVisible();
-  const neu = page.getByRole("region", { name: "Pauschale eintragen" });
-
-  const homeoffice = neu.getByRole("form", { name: "Homeoffice-Pauschale" });
-  await homeoffice.getByLabel("Tage im Homeoffice", { exact: true }).fill("12");
-  await homeoffice.getByRole("button", { name: "72,00\u00a0€ buchen" }).click();
-  await expect(neu.getByRole("status")).toHaveText("Homeoffice-Pauschale über 72,00\u00a0€ gebucht.");
-
-  await pickOption(neu.getByRole("combobox", { name: "Art der Pauschale" }), "Fahrt");
-  const fahrt = neu.getByRole("form", { name: "Fahrt mit dem Privatfahrzeug" });
-  await fahrt.getByLabel("Anlass und Ziel", { exact: true }).fill("Workshop Nordwerk, Karlsruhe");
-  await fahrt.getByLabel("Kilometer einfach", { exact: true }).fill("42,5");
-  await fahrt.getByRole("button", { name: "25,50\u00a0€ buchen" }).click();
-  await expect(neu.getByRole("status")).toHaveText("Fahrt über 25,50\u00a0€ gebucht.");
-
-  await pickOption(neu.getByRole("combobox", { name: "Art der Pauschale" }), "Verpflegung");
-  const verpflegung = neu.getByRole("form", { name: "Verpflegungsmehraufwand" });
-  await verpflegung.getByLabel("Anlass und Ort", { exact: true }).fill("Kundenprojekt, München");
-  await verpflegung.getByRole("combobox", { name: /^Reisetag/ }).selectOption("ganztag");
-  await expect(verpflegung.getByRole("checkbox")).toHaveCount(0);
-  await verpflegung.getByRole("button", { name: "28,00\u00a0€ buchen" }).click();
-  await expect(neu.getByRole("status")).toHaveText("Verpflegungsmehraufwand über 28,00\u00a0€ gebucht.");
-
-  const liste = page.getByRole("region", { name: /^Eingetragen in/ });
-  await expect(liste.getByRole("row")).toHaveCount(4);
-  const zeile = liste.getByRole("row").filter({ hasText: "Karlsruhe" });
-  await zeile.getByRole("button", { name: "Stornieren" }).click();
-  // Ein Storno nennt dasselbe wie das, was es zurücknimmt (DESIGN.md, Rückfragen): Anlass, Strecke und Fahrzeug wie in der Liste
-  await faktenZeigen(page, "Datum", "Anlass und Ziel", "Angaben", "Betrag");
-  await expect(page.getByRole("dialog")).toContainText("Workshop Nordwerk, Karlsruhe");
-  await expect(page.getByRole("dialog")).toContainText("85 km (hin und zurück) · Auto");
-  await expect(page.getByRole("dialog").locator("dd").first()).toHaveText(/^\d{2}\.\d{2}\.\d{4}$/);
-  await bestaetigen(page, "Stornieren");
-  await expect(zeile.getByText("Storniert", { exact: true })).toBeVisible();
-  await expect(page.getByText("100,00\u00a0€", { exact: true })).toBeVisible();
-});
-
-// #676: Sätze aus dem BMF-Schreiben 2026 (5. Dezember 2025), deshalb fest im Jahr 2026 und nicht im laufenden
-test("Pauschalen: Verpflegung im Ausland mit dem Satz des Ortes aus dem BMF-Schreiben", async () => {
-  await go("/pauschalen?jahr=2025");
-  const alt = page.getByRole("region", { name: "Pauschale eintragen" });
-  await pickOption(alt.getByRole("combobox", { name: "Art der Pauschale" }), "Verpflegung");
-  const altesFormular = alt.getByRole("form", { name: "Verpflegungsmehraufwand" });
-  await searchCombobox(altesFormular.getByRole("combobox", { name: "Land", exact: true }), "Albanien");
-  await trefferliste(page)
-    .getByRole("option", { name: /^Albanien/ })
-    .click();
-  await expect(altesFormular.getByRole("button", { name: "18,00\u00a0€ buchen" })).toBeVisible();
-  // Die Liste gehört zum gewählten Jahr. Ein Datum aus 2026 dürfte nicht mit der Vorschau für 2025 gebucht werden.
-  await altesFormular.getByLabel("Datum", { exact: true }).fill("2026-01-01");
-  await altesFormular.getByLabel("Anlass und Ort", { exact: true }).fill("Jahresgrenze");
-  await altesFormular.getByRole("button", { name: /buchen$/ }).click();
-  await expect(altesFormular.getByLabel("Datum", { exact: true })).toHaveAttribute("aria-invalid", "true");
-  await expect(altesFormular.getByText("Wähle einen Tag vom 01.01.2025 bis 31.12.2025.")).toBeVisible();
-
-  await go("/pauschalen?jahr=2026");
-  const neu = page.getByRole("region", { name: "Pauschale eintragen" });
-  await pickOption(neu.getByRole("combobox", { name: "Art der Pauschale" }), "Verpflegung");
-  const verpflegung = neu.getByRole("form", { name: "Verpflegungsmehraufwand" });
-  await verpflegung.getByLabel("Anlass und Ort", { exact: true }).fill("Workshop Alpenblick, Bern");
-  await verpflegung.getByRole("combobox", { name: /^Reisetag/ }).selectOption("ganztag");
-  // Ohne Wahl gilt das Inland; keine Mahlzeitenkürzung für Einzelunternehmen (BMF 23.12.2014, Rn. 12).
-  await expect(verpflegung.getByRole("button", { name: "28,00\u00a0€ buchen" })).toBeVisible();
-  const land = verpflegung.getByRole("combobox", { name: "Land", exact: true });
-  await searchCombobox(land, "bern");
-  await trefferliste(page)
-    .getByRole("option", { name: /^Schweiz – Bern/ })
-    .click();
-  await expect(land).toHaveValue("Schweiz – Bern");
-  await expect(land).toHaveAccessibleDescription(/^82,00\u00a0€ voller Tag, 55,00\u00a0€ An- und Abreisetag/);
-  await verpflegung.getByRole("button", { name: "82,00\u00a0€ buchen" }).click();
-  await expect(neu.getByRole("status")).toHaveText("Verpflegungsmehraufwand über 82,00\u00a0€ gebucht.");
-
-  const zeile = page
-    .getByRole("region", { name: /^Eingetragen in/ })
-    .getByRole("row")
-    .filter({ hasText: "Workshop Alpenblick" });
-  await expect(zeile).toContainText("Voller Tag (24 Stunden unterwegs) · Schweiz – Bern");
-  await zeile.getByRole("button", { name: "Stornieren" }).click();
-  await bestaetigen(page, "Stornieren");
-  await expect(zeile.getByText("Storniert", { exact: true })).toBeVisible();
-});
-
-test("Pauschalen: fehlende Angaben stehen nach dem Druck auf Buchen am Feld, gebucht wird nichts", async () => {
-  await go("/pauschalen");
-  const neu = page.getByRole("region", { name: "Pauschale eintragen" });
-  const liste = page.getByRole("region", { name: /^Eingetragen in/ });
-  const zeilen = await liste.getByRole("row").count();
-
-  // Vor dem ersten Druck kein Fehler, auch wenn das Feld leer ist
-  const homeoffice = neu.getByRole("form", { name: "Homeoffice-Pauschale" });
-  const tage = homeoffice.getByLabel("Tage im Homeoffice", { exact: true });
-  await expect(tage).not.toHaveAttribute("aria-invalid");
-  await homeoffice.getByRole("button", { name: "Buchen" }).click();
-  await expect(tage).toBeFocused();
-  await expect(tage).toHaveAccessibleDescription("Trag die Tage ein.");
-  await tage.fill("0");
-  await expect(tage).toHaveAccessibleDescription("Mindestens ein Tag.");
-
-  // Mehrere Fehler: alle am Feld, der Fokus im ersten
-  await pickOption(neu.getByRole("combobox", { name: "Art der Pauschale" }), "Fahrt");
-  const fahrt = neu.getByRole("form", { name: "Fahrt mit dem Privatfahrzeug" });
-  await fahrt.getByLabel("Datum", { exact: true }).fill(`${YEAR - 1}-12-31`);
-  await fahrt.getByRole("button", { name: "Buchen" }).click();
-  await expect(fahrt.getByLabel("Datum", { exact: true })).toBeFocused();
-  await expect(fahrt.getByLabel("Datum", { exact: true })).toHaveAccessibleDescription(/^Wähle einen Tag vom 01\.01\.\d{4} bis/);
-  await expect(fahrt.getByLabel("Anlass und Ziel", { exact: true })).toHaveAccessibleDescription("Trag Anlass und Ziel ein.");
-  await expect(fahrt.getByLabel("Kilometer einfach", { exact: true })).toHaveAccessibleDescription("Trag die Kilometer ein.");
-  // Der Knopf nennt den Betrag, den der Server bucht: 12,34 km zählen wie dort als 12,3 km, hin und zurück 24,6 km × 0,30 € (#2359)
-  await fahrt.getByLabel("Kilometer einfach", { exact: true }).fill("12,34");
-  await expect(fahrt.getByRole("button", { name: "7,38 € buchen" })).toBeVisible();
-
-  // Auch Verpflegung prüft fehlende Angaben am Feld, ohne eine Buchung anzulegen.
-  await pickOption(neu.getByRole("combobox", { name: "Art der Pauschale" }), "Verpflegung");
-  const verpflegung = neu.getByRole("form", { name: "Verpflegungsmehraufwand" });
-  await verpflegung.getByRole("button", { name: /buchen$/ }).click();
-  await expect(verpflegung.getByLabel("Anlass und Ort", { exact: true })).toBeFocused();
-  await expect(verpflegung.getByLabel("Anlass und Ort", { exact: true })).toHaveAccessibleDescription("Trag Anlass und Ort ein.");
-
-  await expect(neu.getByRole("status")).toHaveCount(0);
-  await expect(liste.getByRole("row")).toHaveCount(zeilen);
-});
-
-test("Pauschalen: Fahrt übernimmt beim Wechsel des Jahres das Vorgabedatum des neuen Jahres", async () => {
-  await go("/pauschalen");
-  const neu = page.getByRole("region", { name: "Pauschale eintragen" });
-  await pickOption(neu.getByRole("combobox", { name: "Art der Pauschale" }), "Fahrt");
-  const fahrt = neu.getByRole("form", { name: "Fahrt mit dem Privatfahrzeug" });
-  await page
-    .getByRole("navigation", { name: "Jahr wählen" })
-    .getByLabel("Jahr", { exact: true })
-    .selectOption(String(YEAR - 1));
-  await expect(page.getByRole("heading", { name: `Pauschalen ${YEAR - 1}`, level: 1 })).toBeVisible();
-  await expect(fahrt.getByLabel("Datum", { exact: true })).toHaveValue(`31.12.${YEAR - 1}`);
-});
-
-test("Pauschalen: Entfernungspauschale für Wege zur Betriebsstätte und Storno (#895)", async () => {
-  await go("/pauschalen");
-  const neu = page.getByRole("region", { name: "Pauschale eintragen" });
-  await pickOption(neu.getByRole("combobox", { name: "Art der Pauschale" }), "Wege zur Betriebsstätte");
-  const wege = neu.getByRole("form", { name: "Wege zwischen Wohnung und Betriebsstätte" });
-  await wege.getByLabel("Tage an der Betriebsstätte", { exact: true }).fill("15");
-  // Mit Komma wie bei „Fahrt“: 12,5 km zählen als 12 volle Kilometer, nicht als 125
-  await wege.getByLabel("Kilometer einfach", { exact: true }).fill("12,5");
-  // Ohne Betriebsstätte bleibt „Buchen“ bedienbar; der Druck schreibt den Fehler ans Feld und setzt den Fokus dorthin (DESIGN.md, Gesperrte Knöpfe)
-  const betriebsstaette = wege.getByLabel("Betriebsstätte", { exact: true });
-  await wege.getByRole("button", { name: "68,40 € buchen" }).click();
-  await expect(betriebsstaette).toBeFocused();
-  await expect(betriebsstaette).toHaveAttribute("aria-invalid", "true");
-  await expect(betriebsstaette).toHaveAccessibleDescription("Trag die Betriebsstätte ein.");
-  await betriebsstaette.fill("Praxis Musterstadt");
-  await expect(betriebsstaette).not.toHaveAttribute("aria-invalid");
-  // ab 2026 0,38 € je Kilometer: 15 Tage × 12 km
-  await wege.getByRole("button", { name: "68,40 € buchen" }).click();
-  await expect(neu.getByRole("status")).toHaveText("Entfernungspauschale über 68,40 € gebucht.");
-
-  const liste = page.getByRole("region", { name: /^Eingetragen in/ });
-  const zeile = liste.getByRole("row").filter({ hasText: "Praxis Musterstadt" });
-  await expect(zeile).toHaveCount(1);
-  await zeile.getByRole("button", { name: "Stornieren" }).click();
-  // Der Monat mit Jahr, dazu Betriebsstätte, Tage und Kilometer wie bei der Buchung
-  await faktenZeigen(page, "Monat", "Betriebsstätte", "Angaben", "Betrag");
-  const dialog = page.getByRole("dialog");
-  await expect(dialog).toContainText("Praxis Musterstadt");
-  await expect(dialog).toContainText("15 Tage × 12 km einfache Entfernung");
-  await expect(dialog.locator("dd").first()).toHaveText(/^[A-ZÄÖÜ][a-zä]+ \d{4}$/);
-  await bestaetigen(page, "Stornieren");
-  await expect(zeile.getByText("Storniert", { exact: true })).toBeVisible();
-});
-
-// #2391: Die Jahrespauschale ermäßigt sich je vollem Monat ohne Mittelpunkt; welche das sind, steht erst am Jahresende
-// fest. Vor dem 31.12. des Jahres steht deshalb statt des Formulars der Grund. 2100 liegt immer davor; dass 2025 das
-// Formular zeigt, prüft der Test der Monats-Kästchen.
-test("Pauschalen: Jahrespauschale Arbeitszimmer erst ab dem 31.12. des Jahres", async () => {
-  await go("/pauschalen?jahr=2100");
-  const spaet = page.getByRole("region", { name: "Pauschale eintragen" });
-  await pickOption(spaet.getByRole("combobox", { name: "Art der Pauschale" }), "Arbeitszimmer (Jahr)");
-  await expect(
-    spaet.getByText(
-      "Die Jahrespauschale 2100 kannst du ab dem 31.12.2100 buchen. Erst dann steht fest, in welchen Monaten das Arbeitszimmer der Mittelpunkt deiner Arbeit war.",
-    ),
-  ).toBeVisible();
-  await expect(spaet.getByRole("form", { name: "Jahrespauschale Arbeitszimmer" })).toHaveCount(0);
-});
-
-// #3000: Der Feldname hing per `htmlFor` am ersten Kästchen, es hieß „Monate mit Mittelpunkt Januar“, und die Gruppe hatte
-// keinen Namen. Jetzt benennt die Gruppe sich selbst (FieldGroup), jedes Kästchen heißt nur wie sein Monat, und der Fehler
-// steht an der Gruppe; der Fokus geht aufs erste Kästchen, weil das fieldset selbst keinen nimmt.
-test("Pauschalen: Monats-Kästchen der Jahrespauschale tragen ihren eigenen Namen (#3000)", async () => {
-  await go("/pauschalen?jahr=2025");
-  const neu = page.getByRole("region", { name: "Pauschale eintragen" });
-  await pickOption(neu.getByRole("combobox", { name: "Art der Pauschale" }), "Arbeitszimmer (Jahr)");
-  const formular = neu.getByRole("form", { name: "Jahrespauschale Arbeitszimmer" });
-
-  const monate = formular.getByRole("group", { name: "Monate mit Mittelpunkt", exact: true });
-  await expect(monate).toBeVisible();
-  for (const name of MONTHS) await expect(monate.getByRole("checkbox", { name, exact: true })).toBeVisible();
-
-  await formular.getByRole("button", { name: "Buchen" }).click();
-  await expect(monate).toHaveAccessibleDescription("Wähl mindestens einen Monat mit Mittelpunkt.");
-  const januar = monate.getByRole("checkbox", { name: "Januar", exact: true });
-  await expect(januar).toBeFocused();
-  // Der Fokus kommt hier vom Mausklick auf „Buchen“, da greift `:focus-visible` der Feldregel nicht; das Kästchen trägt
-  // seinen Ring über `.monats-haken input:focus` (styles.css, DESIGN.md › Felder). Ohne die Regel steht `outlineStyle: none`.
-  const ring = await januar.evaluate((el) => {
-    const probe = document.createElement("span");
-    probe.style.color = "var(--accent)";
-    el.parentElement?.append(probe);
-    const akzent = getComputedStyle(probe).color;
-    probe.remove();
-    const stil = getComputedStyle(el);
-    return { art: stil.outlineStyle, breite: stil.outlineWidth, abstand: stil.outlineOffset, farbe: stil.outlineColor, akzent };
-  });
-  expect(ring, "Ring am fokussierten Kästchen").toMatchObject({ art: "solid", breite: "2px", abstand: "-1px" });
-  // Das Kästchen ist ein natives Kontrollkästchen: es malt mit `accent-color`, der Ring liegt als Kontur darüber
-  expect(ring.farbe, "Ring in der Akzentfarbe").toBe(ring.akzent);
-  // Der Ring gehört ums Kästchen, nicht um das Feld: `min-height: var(--control-h)` an `.field input` machte daraus einen
-  // 13 × 40 px hohen Kasten, und die Kontur zog sich um ihn. Gemessen wird deshalb die Kastengröße selbst (#3059)
-  const kasten = await januar.boundingBox();
-  expect(kasten, "Kästchen ist messbar").not.toBeNull();
-  expect({ breite: Math.round(kasten?.width ?? 0), hoehe: Math.round(kasten?.height ?? 0) }, "Größe des Kästchens in px").toEqual({ breite: 13, hoehe: 13 });
-  // Die Klickfläche trägt die Zeile: `.monats-haken-feld` steht auf `min-height: var(--control-h)` (40px, auf Touchgeräten
-  // 44px), damit ein Monat wie ein Eingabefeld zu treffen ist. Ohne die Zeile misst sie nur die 19px der Schrift (#3059)
-  for (const feld of await monate.locator("label").all()) {
-    await expect(feld).toHaveClass(/\bmonats-haken-feld\b/);
-    expect((await feld.boundingBox())?.height ?? 0, "Höhe der Klickzeile in px").toBeGreaterThanOrEqual(40);
-  }
+  await einkunftsartSetzen(einkunftsart);
 });
 
 // FieldGroup zeigt wie Field, was eine Regel an einer Eingabe darin meldet. „Was“ im Dialog der eingebauten Layouts hat immer
@@ -865,113 +699,39 @@ test("Eine gültige Eingabe neben ungültigen Optionsfeldern lässt die Meldung 
   await expect(dialog).toHaveCount(0);
 });
 
-test("Pauschalen: jede Art ohne axe-Verstöße, hell und dunkel, am Desktop und am Handy", async () => {
-  // barrierefreiheit.spec.ts prüft /pauschalen nur mit der ersten Art; die übrigen Formulare erscheinen erst nach der Wahl
-  const vorher = page.viewportSize();
-  for (const modus of ["hell", "dunkel"]) {
-    for (const viewport of [LAPTOP, { width: 320, height: 720 }]) {
-      await page.setViewportSize(viewport);
-      await page.evaluate((m) => localStorage.setItem("haben-modus", m), modus);
-      await go("/pauschalen");
-      const neu = page.getByRole("region", { name: "Pauschale eintragen" });
-      for (const [art, formular] of [
-        ["Homeoffice", "Homeoffice-Pauschale"],
-        ["Fahrt", "Fahrt mit dem Privatfahrzeug"],
-        ["Verpflegung", "Verpflegungsmehraufwand"],
-        ["Wege zur Betriebsstätte", "Wege zwischen Wohnung und Betriebsstätte"],
-      ] as const) {
-        await pickOption(neu.getByRole("combobox", { name: "Art der Pauschale" }), art);
-        await expect(neu.getByRole("form", { name: formular })).toBeVisible();
-        const { violations } = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]).analyze();
-        expect(
-          violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
-          `${art}, ${modus}, ${viewport.width} px`,
-        ).toEqual([]);
-      }
-    }
-  }
-  await page.evaluate(() => localStorage.setItem("haben-modus", "hell"));
-  if (vorher) await page.setViewportSize(vorher);
-});
-
-test("Pauschalen: Homeoffice-Monat über die Monatsauswahl wählen (#928)", async () => {
-  await go("/pauschalen");
-  const homeoffice = page.getByRole("region", { name: "Pauschale eintragen" }).getByRole("form", { name: "Homeoffice-Pauschale" });
-  const monat = homeoffice.getByLabel("Monat", { exact: true });
-  await monat.click();
-  const dialog = page.getByRole("dialog", { name: "Monat wählen" });
-  await expect(dialog).toBeVisible();
-  await expect(dialog.getByRole("button", { name: "Vorheriges Jahr" })).toBeDisabled();
-  await expect(dialog.getByRole("button", { name: "Nächstes Jahr" })).toBeDisabled();
-  await page.keyboard.press("Escape");
-  await expect(dialog).toBeHidden();
-  await expect(monat).toBeFocused();
-  await monat.click();
-  await dialog.getByRole("button", { name: `Januar ${YEAR}` }).click();
-  await expect(dialog).toBeHidden();
-  await expect(monat).toContainText(`Januar ${YEAR}`);
-});
-
-test("Monatsauswahl: Tab aus dem offenen Raster schließt es, statt das nächste Feld zu verdecken (#928)", async () => {
-  await go("/pauschalen");
-  const homeoffice = page.getByRole("region", { name: "Pauschale eintragen" }).getByRole("form", { name: "Homeoffice-Pauschale" });
-  const monat = homeoffice.getByLabel("Monat", { exact: true });
-  const tage = homeoffice.getByLabel("Tage im Homeoffice", { exact: true });
-  await monat.focus();
-  await page.keyboard.press("Enter");
-  const dialog = page.getByRole("dialog", { name: "Monat wählen" });
-  await expect(dialog).toBeVisible();
-  // Durch Jahreswechsel und Monate bis ins nächste Feld
-  for (let i = 0; i < 20 && !(await tage.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press("Tab");
-  await expect(tage).toBeFocused();
-  await expect(dialog).toBeHidden();
-});
-
-test("Monatsauswahl: offenes Raster ohne axe-Verstöße, hell und dunkel, am Desktop und am Handy (#928)", async () => {
-  const vorher = page.viewportSize();
-  for (const modus of ["hell", "dunkel"]) {
-    for (const viewport of [LAPTOP, { width: 320, height: 720 }]) {
-      await page.setViewportSize(viewport);
-      await page.evaluate((m) => localStorage.setItem("haben-modus", m), modus);
-      await go("/pauschalen");
-      const homeoffice = page.getByRole("region", { name: "Pauschale eintragen" }).getByRole("form", { name: "Homeoffice-Pauschale" });
-      await homeoffice.getByLabel("Monat", { exact: true }).click();
-      const dialog = page.getByRole("dialog", { name: "Monat wählen" });
-      await expect(dialog).toBeVisible();
-      const box = await dialog.boundingBox();
-      expect(box && box.x >= 0 && box.x + box.width <= viewport.width, `${modus}, ${viewport.width} px im Bild`).toBe(true);
-      const { violations } = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]).analyze();
-      expect(
-        violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
-        `${modus}, ${viewport.width} px`,
-      ).toEqual([]);
-      await page.keyboard.press("Escape");
-    }
-  }
-  await page.evaluate(() => localStorage.setItem("haben-modus", "hell"));
-  if (vorher) await page.setViewportSize(vorher);
-});
-
-test("Jahreserklärung: Summen stehen offen, die Einzelzeilen in der Zeile zum Aufklappen, auch per Tastatur (#1253, #355)", async () => {
+test("Jahreserklärung: Karten in der Reihenfolge der Abgabe, Schalter ohne Pfeilzeichen, Summen offen und Zeilen zum Aufklappen (#1253, #355, #3383)", async () => {
   await go(`/jahreserklaerung/${YEAR - 1}`);
-  const ust = page.getByRole("region", { name: "Umsatzsteuererklärung", exact: true });
-  const euer = page.getByRole("region", { name: "Anlage EÜR", exact: true });
-  // Der Kopf des Abschnitts nennt die Summe, aufgeklappt stehen darin ihre Zeilen
-  const umsatzsteuer = ust.locator("summary", { has: page.locator("#ust-zeilen") });
-  await expect(umsatzsteuer).toContainText(/^(Umsatzsteuer|Überschuss).*€/);
-  await expect(ust.getByRole("row", { name: /^Abschlusszahlung|^Erstattung/ })).toBeVisible();
-  await expect(euer.locator("summary").filter({ hasText: "Betriebseinnahmen" })).toContainText("€");
-  await expect(euer.getByRole("row", { name: /^Gewinn|^Verlust/ })).toBeVisible();
-  // Zugeklappt: die Zeilen sind nicht zu sehen, der Knopf zum Aufklappen schon
-  await expect(ust.getByRole("row", { name: /^Umsätze zu 19 %/ })).toBeHidden();
-  await expect(euer.getByRole("row", { name: /^Entnahmen einschließlich/ })).toBeHidden();
-  // Mit der Tastatur: Fokus auf die Summe, Enter klappt auf
-  await umsatzsteuer.focus();
-  await page.keyboard.press("Enter");
-  await expect(ust.getByRole("row", { name: /^Umsätze zu 19 %/ })).toBeVisible();
-  await expect(ust.getByRole("row", { name: /^Abziehbare Vorsteuer aus Rechnungen/ })).toBeVisible();
-  await euer.locator("summary").filter({ hasText: "Entnahmen und Einlagen" }).click();
-  await expect(euer.getByRole("row", { name: /^Entnahmen einschließlich/ })).toBeVisible();
+  await test.step("Jahreserklärung: je Erklärung eine Karte in der Reihenfolge der Abgabe, mit Ergebnis und Stand (#1253, #3383)", async () => {
+    await expect(page.locator(".tax-return").getByRole("heading", { level: 2 })).toHaveText(["Umsatzsteuer", "Anlage EÜR", "Einkommensteuer"]);
+    await expect(page.locator(".tax-return-result")).toHaveText([/^(Abschlusszahlung|Erstattung): .*€$/, /^(Gewinn|Verlust): .*€$/, /^(Gewinn|Verlust): .*€$/]);
+  });
+  await test.step("Jahreserklärung: der Name der Schalter zum Aufklappen enthält kein Pfeilzeichen (#1253)", async () => {
+    const cdp = await page.context().newCDPSession(page);
+    const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+    const namen = nodes.filter((n) => n.role?.value === "DisclosureTriangle").map((n) => String(n.name?.value));
+    expect(namen.some((n) => n.includes("Betriebseinnahmen"))).toBe(true);
+    expect(namen.filter((n) => n.includes("›"))).toEqual([]);
+  });
+  await test.step("Jahreserklärung: Summen stehen offen, die Einzelzeilen in der Zeile zum Aufklappen, auch per Tastatur (#1253, #355)", async () => {
+    const ust = page.getByRole("region", { name: "Umsatzsteuererklärung", exact: true });
+    const euer = page.getByRole("region", { name: "Anlage EÜR", exact: true });
+    // Der Kopf des Abschnitts nennt die Summe, aufgeklappt stehen darin ihre Zeilen
+    const umsatzsteuer = ust.locator("summary", { has: page.locator("#ust-zeilen") });
+    await expect(umsatzsteuer).toContainText(/^(Umsatzsteuer|Überschuss).*€/);
+    await expect(ust.getByRole("row", { name: /^Abschlusszahlung|^Erstattung/ })).toBeVisible();
+    await expect(euer.locator("summary").filter({ hasText: "Betriebseinnahmen" })).toContainText("€");
+    await expect(euer.getByRole("row", { name: /^Gewinn|^Verlust/ })).toBeVisible();
+    // Zugeklappt: die Zeilen sind nicht zu sehen, der Knopf zum Aufklappen schon
+    await expect(ust.getByRole("row", { name: /^Umsätze zu 19 %/ })).toBeHidden();
+    await expect(euer.getByRole("row", { name: /^Entnahmen einschließlich/ })).toBeHidden();
+    // Mit der Tastatur: Fokus auf die Summe, Enter klappt auf
+    await umsatzsteuer.focus();
+    await page.keyboard.press("Enter");
+    await expect(ust.getByRole("row", { name: /^Umsätze zu 19 %/ })).toBeVisible();
+    await expect(ust.getByRole("row", { name: /^Abziehbare Vorsteuer aus Rechnungen/ })).toBeVisible();
+    await euer.locator("summary").filter({ hasText: "Entnahmen und Einlagen" }).click();
+    await expect(euer.getByRole("row", { name: /^Entnahmen einschließlich/ })).toBeVisible();
+  });
 });
 
 test("Jahreserklärung: Berichtigung nach § 15a eintragen, sie ändert die Umsatzsteuer, und wieder entfernen (#3144)", async () => {
@@ -1054,21 +814,6 @@ test("Jahreserklärung: Berichtigung nach § 15a eintragen, sie ändert die Umsa
     });
     await sql.end();
   }
-});
-
-test("Jahreserklärung: der Name der Schalter zum Aufklappen enthält kein Pfeilzeichen (#1253)", async () => {
-  await go(`/jahreserklaerung/${YEAR - 1}`);
-  const cdp = await page.context().newCDPSession(page);
-  const { nodes } = await cdp.send("Accessibility.getFullAXTree");
-  const namen = nodes.filter((n) => n.role?.value === "DisclosureTriangle").map((n) => String(n.name?.value));
-  expect(namen.some((n) => n.includes("Betriebseinnahmen"))).toBe(true);
-  expect(namen.filter((n) => n.includes("›"))).toEqual([]);
-});
-
-test("Jahreserklärung: je Erklärung eine Karte in der Reihenfolge der Abgabe, mit Ergebnis und Stand (#1253, #3383)", async () => {
-  await go(`/jahreserklaerung/${YEAR - 1}`);
-  await expect(page.locator(".tax-return").getByRole("heading", { level: 2 })).toHaveText(["Umsatzsteuer", "Anlage EÜR", "Einkommensteuer"]);
-  await expect(page.locator(".tax-return-result")).toHaveText([/^(Abschlusszahlung|Erstattung): .*€$/, /^(Gewinn|Verlust): .*€$/, /^(Gewinn|Verlust): .*€$/]);
 });
 
 test("Jahreserklärung: der Status zeigt seine offenen Punkte beim Überfahren, ein Klick hält sie offen (#3383)", async () => {
@@ -1272,6 +1017,7 @@ test("Jahreserklärung: Abgabe außerhalb von Haben vermerken, mit Protokoll und
   // Danach gilt die Erklärung als abgegeben: der Status nennt den Tag, das Ergebnis den Betrag, der Vermerk Weg und Ticket (#871)
   const status = ust.locator(".tax-return-head");
   await expect(status).toContainText(`Abgegeben am 02.01.${jahr + 1}`);
+  await fokusAuf(page, karte.getByRole("status").filter({ hasText: `Umsatzsteuererklärung ${jahr} als abgegeben vermerkt.` }));
   await expect(karte).toContainText("Außerhalb von Haben");
   await expect(karte).toContainText("et9f3k2m7q1x");
   // Kein zweiter Vermerk und nichts mehr zum Kopieren oder Übermitteln (#1080)
@@ -1303,7 +1049,7 @@ test("Jahreserklärung: Nach dem Vermerk mit abweichendem Betrag steht der Hinwe
   await dialog.getByRole("button", { name: "Vermerken", exact: true }).click();
   await expect(page.locator("#ust .tax-return-result")).toContainText("987.654,32");
   await expect(karte).toContainText("Haben rechnet");
-  await expect(karte.getByRole("status").filter({ hasText: "weicht vom gerechneten Wert" })).toBeVisible();
+  await fokusAuf(page, karte.getByRole("status").filter({ hasText: "weicht vom gerechneten Wert" }));
 });
 
 test("Zeilenwerte aus dem Übermittlungsprotokoll ersetzen Habens Rechnung (#997)", async () => {
@@ -1358,37 +1104,8 @@ test("Zeilenwerte aus dem Übermittlungsprotokoll ersetzen Habens Rechnung (#997
   await expect(nachtragen.getByLabel("Vereinnahmte Umsatzsteuer sowie Umsatzsteuer auf unentgeltliche Wertabgaben (vereinnahmteUst)")).toBeVisible();
 });
 
-// #484: Das Feld KOST1 erscheint erst, wenn es KOST1-Kostenstellen gibt; die Kostenstelle steht an der Aufwandszeile
-test("Pauschalen: KOST1 am Homeoffice in Liste und Journal", async () => {
-  await go("/pauschalen?jahr=2024");
-  await expect(page.getByRole("region", { name: "Pauschale eintragen" }).getByLabel("Kostenstelle", { exact: true })).toHaveCount(0);
-  const sql = testClient(databaseUrlFuer(DURCHLAUF), { max: 1 });
-  try {
-    await sql.begin(async (tx) => {
-      await tx`select set_config('haben.actor', 'e2e-pauschale-kost', true)`;
-      await tx`insert into cost_centers (dimension, code, name, created_by) values ('kost1', 'BETRIEB_A', 'Betrieb A', 'e2e-pauschale-kost')`;
-    });
-    await go("/pauschalen?jahr=2024");
-    const neu = page.getByRole("region", { name: "Pauschale eintragen" });
-    await pickOption(neu.getByLabel("Kostenstelle", { exact: true }), "BETRIEB_A Betrieb A");
-    const homeoffice = neu.getByRole("form", { name: "Homeoffice-Pauschale" });
-    await homeoffice.getByLabel("Tage im Homeoffice", { exact: true }).fill("6");
-    await homeoffice.getByRole("button", { name: "36,00\u00a0€ buchen" }).click();
-    await expect(neu.getByRole("status")).toHaveText("Homeoffice-Pauschale über 36,00\u00a0€ gebucht.");
-
-    const liste = page.getByRole("region", { name: /^Eingetragen in/ });
-    await expect(liste.getByRole("columnheader", { name: "KOST1" })).toBeVisible();
-    await expect(liste.getByRole("row").filter({ hasText: "Homeoffice" })).toContainText("BETRIEB_A");
-    const zeilen =
-      await sql`select l.kost1 from journal_lines l join pauschalen p on p.journal_entry_id = l.entry_id where p.date between '2024-01-01' and '2024-12-31' order by l.debit desc`;
-    expect(zeilen.map((z) => z.kost1)).toEqual(["BETRIEB_A", null]);
-  } finally {
-    await sql.end();
-  }
-});
-
 test("Seiten mit den Daten dieses Abschnitts ohne axe-Verstöße", async () => {
-  await ohneAxeVerstoesse(page, ["/pauschalen", "/finanzamt", "/fristen", "/einstellungen?bereich=elster"]);
+  await ohneAxeVerstoesse(page, ["/finanzamt", "/fristen", "/einstellungen?bereich=elster"]);
   // Mit hinterlegtem Zertifikat; barrierefreiheit.spec.ts sieht die Seite ohne
   await kontrasteInThemes(page, ["/einstellungen?bereich=elster"]);
 });

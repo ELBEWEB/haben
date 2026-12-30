@@ -8,7 +8,10 @@ import {
   type Cents,
   inBasisPoints,
   inCents,
+  istSphaerenEinnahme,
   kalenderjahr,
+  sphaerenAktiv,
+  sphaerenEinnahmeFehler,
 } from "@haben/core";
 import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
@@ -16,7 +19,8 @@ import type { Tx } from "../../db/index.ts";
 import { openBooks, post } from "../buchhaltung/index.ts";
 import { loadCostCenterCodes, ohneSphaere, SPHAERE_ANLEGEN, type CostCenterCodes } from "../kostenstellen/index.ts";
 import { kleinunternehmerForMonth } from "../stammdaten/index.ts";
-import { CashError, lockCash, nextNumber, type CashEntry } from "./cash.ts";
+import { CashError, nextNumber, type CashEntry } from "./cash.ts";
+import { lockCash } from "./cash-lock.ts";
 
 /*
  * Bareinnahme ohne Rechnung im Kassenbuch (#276), etwa die Tagessumme eines Marktstands: Kasse an Erlöse mit der
@@ -78,7 +82,7 @@ export async function createCashIncome(actor: string, input: CashIncomeInput, to
 
 /**
  * Bucht eine Bareinnahme ohne Rechnung in einer laufenden Transaktion, nach dem Sperren der Kasse; auch für den Teil einer
- * aufgeteilten Barzahlung über dem Rechnungsbetrag (cash-invoice.ts). Prüft die Behandlung gegen den Kleinunternehmer-Stand.
+ * aufgeteilten Barzahlung über dem Rechnungsbetrag (cash-invoice.ts). Prüft die Behandlung gegen Kleinunternehmer-Stand und Sphären.
  */
 export async function bookCashIncome(
   tx: Tx,
@@ -88,12 +92,13 @@ export async function bookCashIncome(
   const { date, amount, text, angabe, kostenstellen } = input;
   // Stand am Ende des Monats der Bareinnahme, wie die Voranmeldung ihn liest (computeVatFigures)
   const kleinunternehmer = await kleinunternehmerForMonth(kalenderjahr(date), Number(date.slice(5, 7)), tx);
-  const fehler = bareinnahmeFehler(angabe, kleinunternehmer);
+  const fehler = sphaerenEinnahmeFehler(angabe.behandlung, sphaerenAktiv(books)) ?? bareinnahmeFehler(angabe, kleinunternehmer);
   if (fehler) throw new CashError(fehler);
   const id = crypto.randomUUID();
   const journalEntryId = await post(tx, books, {
     date,
-    description: `${text} · ${bareinnahmeText(angabe)}`,
+    // Die Art vorn wie bei der Bank (kategoriebuchung)
+    description: istSphaerenEinnahme(angabe.behandlung) ? `${bareinnahmeText(angabe)} · ${text}` : `${text} · ${bareinnahmeText(angabe)}`,
     sourceType: "kasse",
     sourceId: id,
     lines: bareinnahmePosting(angabe, amount, books.kontenrahmen, kostenstellen),

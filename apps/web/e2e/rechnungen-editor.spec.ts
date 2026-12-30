@@ -12,8 +12,10 @@ import {
   editorAbschnittZuklappen,
   gesamtrabattEintragen,
   gesamtrabattFeld,
+  referenzFeld,
 } from "./editor-abschnitte.ts";
 import { abzugEinspielen } from "./abzug.ts";
+import { sitzungAuffrischen } from "./frische-sitzung.ts";
 import { pickAndClear, pickOption } from "./pick-option.ts";
 import { kleinbetragOhneAnschriftPruefen } from "./kleinbetrag.ts";
 import { manuelleSondergebietePruefen, sondergebietePruefen, sondergebietsLeistungsortPruefen } from "./sondergebiete.ts";
@@ -214,9 +216,7 @@ test("Rechnungseditor: was eine Vorgabe hat, steht eingeklappt unter den Positio
     "Zahlungsart",
     "Umsatzsteuer",
     "Währung",
-    "Bestellnummer (optional)",
-    "Eigene Auftragsnummer (optional)",
-    "Lieferscheinnummer (optional)",
+    "Nummer zu Bestellung (vom Käufer)",
     "Rechnungsart",
     "E-Rechnungsformat",
     "Sprache",
@@ -228,7 +228,7 @@ test("Rechnungseditor: was eine Vorgabe hat, steht eingeklappt unter den Positio
   await einePositionAusfuellen();
   // Gesetztes steht in der Überschrift, auch zugeklappt
   await editorAbschnittOeffnen(page, "Bestellung und Lieferung");
-  await page.getByLabel("Bestellnummer (optional)", { exact: true }).fill("4500-2457");
+  await referenzFeld(page, "Bestellung (vom Käufer)").fill("4500-2457");
   await expect(editorAbschnittKopf(page, "Bestellung und Lieferung")).toContainText("Bestellnr. 4500-2457");
   await zuklappen("Bestellung und Lieferung");
   await expect(editorAbschnittKopf(page, "Bestellung und Lieferung")).toContainText("Bestellnr. 4500-2457");
@@ -249,9 +249,7 @@ test("Rechnungseditor: was eine Vorgabe hat, steht eingeklappt unter den Positio
   await expect(editorAbschnittKopf(page, "Bestellung und Lieferung")).toContainText("Bestellnr. 4500-2457");
   await expect(editorAbschnittKopf(page, "Zahlung")).toContainText("Überweisung, 30 Tage");
   await expect(editorAbschnittKopf(page, "Rechnungsart, E-Rechnung und Sprache")).toContainText("Rechnung, ZUGFeRD, Englisch");
-  await expect((await editorAbschnittOeffnen(page, "Bestellung und Lieferung")).getByLabel("Bestellnummer (optional)", { exact: true })).toHaveValue(
-    "4500-2457",
-  );
+  await expect(referenzFeld(await editorAbschnittOeffnen(page, "Bestellung und Lieferung"), "Bestellung (vom Käufer)")).toHaveValue("4500-2457");
   await expect((await editorAbschnittOeffnen(page, "Zahlung")).getByLabel("Zahlungsziel in Tagen", { exact: true })).toHaveValue("30");
   await entwurfLoeschen();
 });
@@ -562,6 +560,7 @@ test("Auftragsbestätigungen: lange Wörter in Kunde und externer Referenz brech
   await rechte.getByRole("group", { name: "KI-Assistent (MCP)" }).getByRole("button", { name: "Aus" }).click();
   await rechte.getByRole("group", { name: "Auftragsbestätigungen" }).getByRole("button", { name: "Festschreiben" }).click();
   await rechte.getByRole("group", { name: "Kontakte" }).getByRole("button", { name: "Schreiben" }).click();
+  await sitzungAuffrischen(DURCHLAUF);
   await form.getByRole("button", { name: "Token anlegen" }).click();
   const headers = { Authorization: `Bearer ${await tokens.getByLabel(/Token für „AB anlegen Review“/).inputValue()}` };
   // Ein Wort ohne Trennstelle, breiter als die Spalte Kunde bei 1025 px mit ausgeklappter Navigation

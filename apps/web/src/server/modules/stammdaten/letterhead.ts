@@ -3,11 +3,13 @@ import {
   bekannteLayoutOptionen,
   designWithDefaults,
   isKapitalgesellschaft,
+  type LayoutAngabe,
   legalAsColumn,
   legalFooterIssues,
   letterheadDesignInputSchema,
   type LetterheadDesign,
   type LetterheadDesignInput,
+  raenderFehler,
 } from "@haben/core";
 import type { Letterhead } from "@haben/dokumente";
 import { eq, sql } from "drizzle-orm";
@@ -24,6 +26,8 @@ export class AccentColorError extends UserError {}
 
 export class FooterError extends UserError {}
 
+export class BriefpapierRandError extends UserError {}
+
 async function footerIssues(tx: Db | Tx, design: LetterheadDesign): Promise<string[]> {
   const columns = activeFooterColumns(design);
   if (!columns) return [];
@@ -36,10 +40,6 @@ async function footerIssues(tx: Db | Tx, design: LetterheadDesign): Promise<stri
 }
 
 /**
- * Ein Wechsel des Layouts oder der Fassung, der die Pflichtangaben erst zur eigenen Spalte macht, prüft die Fußzeile
- * wie ein Speichern; sonst stünden neben 4 eigenen Spalten 5 auf dem Blatt (#1651)
- */
-/**
  * Wer die Fußzeile prüft und danach schreibt, nimmt zuerst diese Sperre: Sonst lesen zwei gleichzeitige Änderungen denselben
  * Stand, jede geht für sich, und zusammengeführt stünden 5 Spalten auf dem Blatt
  */
@@ -47,6 +47,10 @@ export async function lockFooter(tx: Tx): Promise<void> {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext('haben.fusszeile'))`);
 }
 
+/**
+ * Ein Wechsel des Layouts oder der Fassung, der die Pflichtangaben erst zur eigenen Spalte macht, prüft die Fußzeile
+ * wie ein Speichern; sonst stünden neben 4 eigenen Spalten 5 auf dem Blatt (#1651)
+ */
 export async function checkLayoutSwitch(tx: Db | Tx, current: LetterheadDesign, next: LetterheadDesign): Promise<void> {
   if (!legalAsColumn(next) || legalAsColumn(current)) return;
   const issues = await footerIssues(tx, next);
@@ -65,6 +69,19 @@ async function checkFooter(tx: Tx, changes: LetterheadDesignInput, profil: strin
     const issues = await footerIssues(tx, next);
     if (issues.length > 0) throw new FooterError(issues.join(" "));
   } else if (changes.layoutOptions) await checkLayoutSwitch(tx, current, next);
+}
+
+/** Ränder neben dem Briefpapier (#665): Beide zusammen müssen dem Inhalt genug Breite lassen, auch wenn die Eingabe nur einen nennt */
+async function checkRaender(tx: Tx, changes: LetterheadDesignInput, profil: string | null): Promise<void> {
+  if (!("backgroundMarginLeft" in changes) && !("backgroundMarginRight" in changes)) return;
+  raenderPruefen({ ...(await loadDesign(tx, profil)), ...changes });
+}
+
+/** Wirft mit der Meldung je Seite, wenn sich die Ränder nicht verwenden lassen; auch für die Übernahme aus einer Datei */
+export function raenderPruefen(design: LetterheadDesignInput): void {
+  const { links, rechts } = raenderFehler(design);
+  const fehler = [links && `Rand links: ${links}`, rechts && `Rand rechts: ${rechts}`].filter(Boolean);
+  if (fehler.length > 0) throw new BriefpapierRandError(fehler.join(" "));
 }
 
 /** Ohne gespeichertes Profil gelten die Vorgaben; Einstellungen, die eine ältere Zeile nicht kennt, ebenso */
@@ -105,6 +122,12 @@ export async function loadLetterhead(q: Db | Tx = db, profil?: string | null): P
   };
 }
 
+/** Was eigene Layouts über sich selbst sagen (#1472), nach ID */
+async function eigeneAngaben(tx: Tx): Promise<Map<string, LayoutAngabe>> {
+  const rows = await tx.select({ id: schema.belegLayouts.id, angabe: schema.belegLayouts.selfDescription }).from(schema.belegLayouts);
+  return new Map(rows.flatMap(({ id, angabe }) => (angabe ? [[id, angabe] as const] : [])));
+}
+
 /** Ändert ein Markenprofil, ohne Angabe das Standardprofil; was die Eingabe nicht nennt, bleibt. Farben werden groß geschrieben gespeichert */
 export async function saveDesign(actor: string, input: LetterheadDesignInput, profil?: string | null): Promise<LetterheadDesign> {
   const parsed = letterheadDesignInputSchema.safeParse(input);
@@ -116,11 +139,12 @@ export async function saveDesign(actor: string, input: LetterheadDesignInput, pr
       "footerColumns" in input && !("footerCustom" in input) ? { ...input, footerCustom: input.footerColumns !== null } : input;
     // Eine eigene Farbe gilt ab jetzt statt der des Layouts; „Wie im Layout“ schaltet sie erst ausdrücklich wieder ab
     const changes: LetterheadDesignInput = rest.accent ? { accentFromLayout: false, ...rest, accent: rest.accent.toUpperCase() } : rest;
-    const optionen = layoutOptions ? bekannteLayoutOptionen(layoutOptions) : undefined;
+    const optionen = layoutOptions ? bekannteLayoutOptionen(layoutOptions, await eigeneAngaben(tx)) : undefined;
     if (optionen) changes.layoutOptions = optionen;
     await lockFooter(tx);
     const id = profil ? await profilZumSchreiben(tx, profil) : null;
     await checkFooter(tx, changes, id);
+    await checkRaender(tx, changes, id);
     // In der Datenbank zusammenführen: Lesen und danach Schreiben ließe zwei gleichzeitige Änderungen sich überschreiben.
     // Optionen je Layout zusammenführen: Die Wahl für Atelier überschreibt nicht die für Elegant
     const settings = optionen

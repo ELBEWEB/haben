@@ -1,5 +1,5 @@
-import { formatEuro, VORJAHRESGRENZE } from "@haben/core";
-import type { ReactNode } from "react";
+import { type Belegart, belegartWorte, formatEuro, VORJAHRESGRENZE } from "@haben/core";
+import type { ReactNode, RefObject } from "react";
 import type { UmsatzgrenzeBestaetigung } from "../lib/kleinunternehmer.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 
@@ -15,12 +15,18 @@ const ACTION = {
 export function UmsatzgrenzeDialog({
   warnung,
   action,
+  art,
+  fokusDanach,
   onClose,
   onConfirm,
   children,
 }: {
   warnung: UmsatzgrenzeBestaetigung;
   action: keyof typeof ACTION;
+  /** Belegart der übernommenen Rechnung; im Editor immer eine Rechnung */
+  art?: Belegart;
+  /** Im Editor der Knopf „Festschreiben“, siehe ConfirmDialog; beim Übernehmen ist der Knopf beim Öffnen schon wieder frei */
+  fokusDanach?: RefObject<HTMLElement | null>;
   onClose: () => void;
   onConfirm: () => void;
   /** Was bei Abbruch geschieht */
@@ -32,7 +38,7 @@ export function UmsatzgrenzeDialog({
       open
       title={
         warnung.vorjahresumsatz === undefined
-          ? `Rechnung trotz möglicher Überschreitung der Umsatzgrenze ${verb}?`
+          ? `${belegartWorte(art).wort} trotz möglicher Überschreitung der Umsatzgrenze ${verb}?`
           : "Kleinunternehmerregelung wegen Vorjahresumsatz prüfen"
       }
       confirmLabel={`Trotzdem ${verb}`}
@@ -44,6 +50,7 @@ export function UmsatzgrenzeDialog({
             ]
           : [{ label: "Im Vorjahr laut Buchungen vereinnahmt", value: formatEuro(warnung.vorjahresumsatz), strong: true }]),
       ]}
+      fokusDanach={fokusDanach}
       onClose={onClose}
       onConfirm={onConfirm}
     >

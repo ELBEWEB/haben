@@ -1,13 +1,15 @@
 import { tabTitel } from "../../../lib/tab-titel.ts";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { z } from "zod";
+import { z } from "zod/mini";
 import { ActionBar } from "../../../components/ActionBar.tsx";
 import { DAUERBELEG_FORM_ID, DauerbelegForm } from "../../../components/DauerbelegForm.tsx";
 import { Icon } from "../../../components/Icon.tsx";
 import { NoticeBanner } from "../../../components/NoticeBanner.tsx";
 import { dauerbelegFormData } from "../../../lib/dauerbeleg.ts";
 import { type DauerbelegValues, leererDauerbeleg } from "../../../lib/dauerbeleg-werte.ts";
+import { formatDate } from "../../../lib/format.ts";
+import { textInAdresse } from "../../../lib/text-in-adresse.ts";
 import { useAction } from "../../../lib/use-action.ts";
 import { getDauerbelegForm, pruefeVorlagegrundlagen, saveDauerbeleg } from "../../../server/functions/dauerbelege.ts";
 
@@ -17,23 +19,25 @@ export const Route = createFileRoute("/_app/dauerbelege/neu")({
    * Eine zu lange Kennung scheitert nicht an der Suche, sondern an derselben Prüfung wie jeder Unsinn
    */
   validateSearch: z.object({
-    beleg: z.union([z.string(), z.number()]).transform(String).optional(),
+    beleg: z.optional(textInAdresse(z.string())),
+    /** umsatz: aus der regelmäßigen Abbuchung vorbelegen, zu der dieser Umsatz gehört (#4063); sonst wie `beleg` */
+    umsatz: z.optional(textInAdresse(z.string())),
   }),
-  loaderDeps: ({ search }) => ({ beleg: search.beleg ?? null }),
-  loader: ({ deps }) => getDauerbelegForm({ data: { beleg: deps.beleg } }),
+  loaderDeps: ({ search }) => ({ beleg: search.beleg ?? null, umsatz: search.umsatz ?? null }),
+  loader: ({ deps }) => getDauerbelegForm({ data: deps }),
   head: () => ({ meta: [{ title: tabTitel("Neuer Dauerbeleg") }] }),
   component: NewDauerbelegPage,
 });
 
 function NewDauerbelegPage() {
-  const { suppliers, categories, kostenstellen, kleinunternehmer, today, vorlage } = Route.useLoaderData();
+  const { suppliers, categories, ownAccounts, kostenstellen, kleinunternehmer, today, vorlage, ausUmsatz } = Route.useLoaderData();
   const { rechtsform } = Route.useRouteContext();
   const navigate = useNavigate();
   const save = useServerFn(saveDauerbeleg);
   const pruefeVorlage = useServerFn(pruefeVorlagegrundlagen);
   const { busy, notice, run } = useAction();
   // Anfangswerte aus dem Beleg (#3298), sonst das leere Formular; die Datei des Belegs wird nicht hochgeladen
-  const initial: DauerbelegValues = vorlage?.initial ?? leererDauerbeleg(today);
+  const initial: DauerbelegValues = vorlage?.initial ?? ausUmsatz?.initial ?? leererDauerbeleg(today);
   // Oben und am Handy in der Leiste unten (DESIGN.md, Beleg-Editoren)
   const anlegen = (
     <button type="submit" form={DAUERBELEG_FORM_ID} className="btn btn-primary" disabled={busy}>
@@ -67,10 +71,11 @@ function NewDauerbelegPage() {
           <span>{vorlage.hinweis}</span>
         </div>
       )}
+      {!vorlage && ausUmsatz && <AusAbbuchung beleg={ausUmsatz.beleg} liegtZurueck={ausUmsatz.initial.nextDate < today} />}
       <DauerbelegForm
-        key={vorlage?.belegId ?? "neu"}
+        key={vorlage?.belegId ?? ausUmsatz?.transactionId ?? "neu"}
         initial={initial}
-        stammdaten={{ suppliers, categories, kostenstellen, kleinunternehmer, rechtsform }}
+        stammdaten={{ suppliers, categories, ownAccounts, kostenstellen, kleinunternehmer, rechtsform }}
         vorlage={{ isNew: true, ...(vorlage ? { datei: vorlage.datei, satzOffen: vorlage.hinweis !== null } : {}) }}
         busy={busy}
         run={run}
@@ -89,5 +94,26 @@ function NewDauerbelegPage() {
       />
       <ActionBar>{anlegen}</ActionBar>
     </>
+  );
+}
+
+/** Woher die Angaben kommen, wenn das Formular aus einer regelmäßigen Abbuchung vorbelegt ist (#4063) */
+function AusAbbuchung({ beleg, liegtZurueck }: { beleg: { id: string; datum: string | null } | null; liegtZurueck: boolean }) {
+  return (
+    <p className="small" style={{ margin: 0 }}>
+      Vorbelegt aus der regelmäßigen Abbuchung
+      {beleg && (
+        <>
+          {" "}
+          und ihrem letzten{" "}
+          <Link to="/belege/$id" params={{ id: beleg.id }}>
+            Beleg
+          </Link>
+          {beleg.datum && ` vom ${formatDate(beleg.datum)}`}
+        </>
+      )}
+      . Lade den Vertrag oder die Dauerrechnung hoch und prüfe, ob dieses Dokument die Umsatzsteuer ausweist.
+      {liegtZurueck && " Der nächste Termin liegt schon zurück: Nach dem Speichern legt Haben innerhalb einer Stunde auch die Belege seitdem an."}
+    </p>
   );
 }

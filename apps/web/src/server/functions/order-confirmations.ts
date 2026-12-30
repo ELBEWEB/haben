@@ -8,6 +8,7 @@ import {
   confirmationToInvoice,
   quoteBilledProblem,
   createOrderConfirmation,
+  deliveryStatusByConfirmation,
   getOrderConfirmation,
   listDeliveryNotes,
   listOrderConfirmations,
@@ -28,7 +29,8 @@ export const getOrderConfirmations = createServerFn({ method: "GET" })
       listOrderConfirmations({ search: data.search, limit: PAGE_SIZE, offset: ((data.page ?? 1) - 1) * PAGE_SIZE }),
       data.search ? orderConfirmationCount() : null,
     ]);
-    return { ...list, alle: alle ?? list.total };
+    const states = await deliveryStatusByConfirmation(list.data.map((row) => row.id));
+    return { ...list, data: list.data.map((row) => ({ ...row, delivery: states.get(row.id)! })), alle: alle ?? list.total };
   });
 
 export const getNewOrderConfirmation = createServerFn({ method: "GET" })
@@ -41,7 +43,8 @@ export const getNewOrderConfirmation = createServerFn({ method: "GET" })
       listContactChoices("kunde"),
       listUnits(),
       loadCompany(),
-      standardTexte("auftragsbestaetigung"),
+      // Ohne Angebot gilt das Standardprofil (#245), wie beim Festschreiben
+      standardTexte("auftragsbestaetigung", null),
       listTextBlocks(),
       editorArticles(),
     ]);

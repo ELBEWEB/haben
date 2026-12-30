@@ -7,7 +7,7 @@ import {
   evatrMeldung,
   evatrPruefbar,
   normalizeUstId,
-  parsePeriodKey,
+  parseZmKey,
   periodKey,
   periodLabel,
   type VatPeriod,
@@ -15,12 +15,13 @@ import {
 import {
   evatrAbgeschaltet,
   findContactsByUstId,
+  getContact,
   letzteBestaetigungen,
-  listContacts,
   listUstIdBestaetigungen,
+  searchContactAddresses,
   type UstIdBestaetigung,
 } from "../stammdaten/index.ts";
-import { zmOverview, zmQuartale, zuBestaetigendeNummern } from "../umsatzsteuer/index.ts";
+import { zmOverview, zmZeitraeume, zuBestaetigendeNummern } from "../umsatzsteuer/index.ts";
 import { z } from "zod";
 
 /*
@@ -37,12 +38,12 @@ const KONTAKTE_HOECHSTENS = 10;
 
 export const ustidBestaetigungenInput = {
   ustid: z.string().max(20).optional().describe("USt-IdNr., etwa ATU12345678"),
-  kontakt: z.string().max(100).optional().describe("Name oder Kundennummer des Kontakts"),
+  kontakt: z.string().max(100).optional().describe("Teil des Namens, der Kunden- oder Lieferantennummer oder der USt-IdNr. des Kontakts"),
   quartal: z
     .string()
-    .regex(/^\d{4}-Q[1-4]$/)
+    .regex(/^\d{4}(-Q[1-4])?$/)
     .optional()
-    .describe("Quartal der Meldung als JJJJ-Q1 bis JJJJ-Q4"),
+    .describe("Quartal der Meldung als JJJJ-Q1 bis JJJJ-Q4, bei jährlicher Meldung das Jahr als JJJJ"),
 };
 
 type Link = (path: string) => string;
@@ -71,19 +72,21 @@ async function zurNummer(ustid: string, jetzt: Date, link: Link) {
   const nummer = normalizeUstId(ustid);
   if (!evatrPruefbar(nummer)) return { ustId: nummer, hinweis: NICHT_PRUEFBAR };
   const letzte = (await letzteBestaetigungen([nummer])).get(nummer);
-  const kontakte = letzte ? [] : await findContactsByUstId(nummer);
+  // Die Antwort überdauert das Löschen ihres Kontakts (#3830); dann wie ohne Antwort die Kontakte, die die Nummer heute tragen
+  const kontakt = letzte && (await getContact(letzte.contactId))?.contact;
+  const kontakte = kontakt ? [] : await findContactsByUstId(nummer);
   return {
     ustId: nummer,
     letzteAntwort: letzteAntwort(letzte, jetzt),
-    ...(letzte
-      ? { kontakt: link(`/kontakte/${letzte.contactId}`) }
+    ...(kontakt
+      ? { kontakt: link(`/kontakte/${kontakt.id}`) }
       : { kontakteMitDieserNummer: kontakte.map((k) => ({ name: k.name, link: link(`/kontakte/${k.id}`) })) }),
   };
 }
 
 /** Zu Kontakten nach Name oder Nummer: je Nummer die letzte Antwort am Kontakt, auch zu früheren Nummern, wie die Karte */
 async function zuKontakten(suche: string, jetzt: Date, link: Link) {
-  const treffer = await listContacts(true, undefined, suche.trim());
+  const treffer = await searchContactAddresses(suche.trim(), { mitArchivierten: true });
   const kontakte = await Promise.all(
     treffer.slice(0, KONTAKTE_HOECHSTENS).map(async (k) => {
       const antworten = await listUstIdBestaetigungen(k.id);
@@ -106,15 +109,15 @@ async function zuKontakten(suche: string, jetzt: Date, link: Link) {
   return { anzahl: treffer.length, kontakte };
 }
 
-/** Die nächste Zusammenfassende Meldung: das früheste Quartal ohne Übermittlung, sonst das letzte mit Meldung */
-async function naechstesQuartal(): Promise<VatPeriod | null> {
-  const quartale = await zmQuartale();
-  return quartale.find((q) => !q.sent) ?? quartale.at(-1) ?? null;
+/** Die nächste Zusammenfassende Meldung: der früheste Zeitraum ohne Übermittlung, sonst der letzte mit Meldung */
+async function naechsterZeitraum(): Promise<VatPeriod | null> {
+  const zeitraeume = await zmZeitraeume();
+  return zeitraeume.find((z) => !z.sent) ?? zeitraeume.at(-1) ?? null;
 }
 
-/** Nummern, die die Meldung des Quartals als Nächstes sendet und die keine frische gültige Antwort haben, wie die Vorprüfung */
+/** Nummern, die die Meldung des Zeitraums als Nächstes sendet und die keine frische gültige Antwort haben, wie die Vorprüfung */
 async function zurZm(quartal: string | undefined, jetzt: Date, link: Link) {
-  const period = quartal ? parsePeriodKey(quartal) : await naechstesQuartal();
+  const period = quartal ? parseZmKey(quartal) : await naechsterZeitraum();
   if (!period) return { zm: null, hinweis: "Es gibt keine Rechnung für eine Zusammenfassende Meldung." };
   const meldung = await zmOverview(period);
   const nummern = [...zuBestaetigendeNummern(meldung.naechste.zeilen)].filter(evatrPruefbar);

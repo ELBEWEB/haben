@@ -1,30 +1,38 @@
 import {
-  ACCOUNTS,
   dauerfristActive,
+  dauerfristActiveAt,
   dauerfristFrequency,
+  dauerfristZeitraeume,
+  fehlendeVoranmeldungen,
   filingPeriodsOfYear,
+  fromMonthOfPeriod,
+  isQuarter,
+  monateMitTaetigkeit,
+  periodLabel,
   sondervorauszahlung,
   sondervorauszahlungFor,
   sondervorauszahlungTermin,
   toElsterSteuernummer,
-  type Bundesland,
   type Cents,
   type DauerfristSetting,
   type VatFrequency,
   type VatFrequencySetting,
   type VatPeriod,
-  kalenderjahrZeitraum,
-  kalenderjahr,
 } from "@haben/core";
 import { buildDauerfristXml, type ElsterClient, type ElsterResult } from "@haben/elster";
-import { and, desc, eq, min, sql } from "drizzle-orm";
+import { and, desc, eq, gt } from "drizzle-orm";
 import { withActor } from "../../db/actor.ts";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
+import { beginnDerBuecher } from "../buchhaltung/index.ts";
 import { type Abgabeart, PRODUKT_VERSION, protokollSpalten, SPERRE, uebermitteln, underSendLock, type ElsterVorgang } from "../elster/index.ts";
 import { companyIssueSentences, loadCompany } from "../stammdaten/index.ts";
+import { today } from "../../today.ts";
 import { VatError } from "./vat.ts";
-import { loadFrequencies } from "./zeitraum.ts";
+import { ladeSelbstGeschuldet } from "./selbst-geschuldet.ts";
+import { abgegebeneZeitraeume, kleinunternehmerAmMonatsende, loadFrequencies } from "./zeitraum.ts";
+import { beginnNachAntrag, beginnVonHand, KEINE_BEI_VIERTELJAEHRLICH, type Firma } from "./dauerfrist-beginn.ts";
 import { dauerfristEuerHinweis } from "./dauerfrist-euer-hinweis.ts";
+import { ladeGezahlteSondervorauszahlungen } from "./sondervorauszahlung-gezahlt.ts";
 
 /*
  * Dauerfristverlängerung (§ 46–48 UStDV): Antrag bzw. Anmeldung der Sondervorauszahlung über ELSTER (USt 1 H), der Stand
@@ -33,14 +41,19 @@ import { dauerfristEuerHinweis } from "./dauerfrist-euer-hinweis.ts";
 
 export async function loadDauerfrist(q: Db | Tx = db): Promise<DauerfristSetting[]> {
   return q
-    .select({ year: schema.vatExtensions.year, active: schema.vatExtensions.active, sondervorauszahlung: schema.vatExtensions.sondervorauszahlung })
+    .select({
+      year: schema.vatExtensions.year,
+      active: schema.vatExtensions.active,
+      sondervorauszahlung: schema.vatExtensions.sondervorauszahlung,
+      fromMonth: schema.vatExtensions.fromMonth,
+    })
     .from(schema.vatExtensions)
     .orderBy(schema.vatExtensions.year);
 }
 
-/** Besteht die Dauerfristverlängerung im Jahr des Zeitraums? Dann ist die Voranmeldung einen Monat später fällig */
-export async function dauerfristFor(year: number, q: Db | Tx = db): Promise<boolean> {
-  return dauerfristActive(await loadDauerfrist(q), year);
+/** Gilt die Dauerfristverlängerung für den Zeitraum? Dann ist seine Voranmeldung einen Monat später fällig */
+export async function dauerfristFor(period: VatPeriod, q: Db | Tx = db): Promise<boolean> {
+  return dauerfristActiveAt(await loadDauerfrist(q), period);
 }
 
 export interface DauerfristInput {
@@ -48,6 +61,8 @@ export interface DauerfristInput {
   active: boolean;
   /** Außerhalb von Haben angemeldete Sondervorauszahlung in Cent (volle Euro); null ohne */
   sondervorauszahlung: Cents | null;
+  /** Erster Monat des Zeitraums, ab dem sie gilt; null: das ganze Jahr bzw. ab der Gründung */
+  fromMonth: number | null;
 }
 
 /**
@@ -55,16 +70,13 @@ export interface DauerfristInput {
  * „Umsatzsteuer-Vorauszahlungen 1/11“)? Ein nur von Hand eingetragener Stand lässt sich dagegen zurücknehmen.
  */
 async function sondervorauszahlungFiled(tx: Tx, year: number): Promise<boolean> {
-  const [row] = await tx.execute<{ filed: boolean }>(sql`
-    select exists (
-      select 1 from vat_extension_submissions s
-      where s.year = ${year} and s.kind = 'send' and s.ok and coalesce(s.kz38, 0) > 0
-    ) or exists (
-      select 1 from journal_lines l join journal_entries e on e.id = l.entry_id
-      where e.date >= ${kalenderjahrZeitraum(year).von} and e.date <= ${kalenderjahrZeitraum(year).bis}
-        and l.account = case e.kontenrahmen when 'SKR03' then ${ACCOUNTS.SKR03.sondervorauszahlung} else ${ACCOUNTS.SKR04.sondervorauszahlung} end
-    ) as filed`);
-  return Boolean(row?.filed);
+  const s = schema.vatExtensionSubmissions;
+  const [gesendet] = await tx
+    .select({ id: s.id })
+    .from(s)
+    .where(and(eq(s.year, year), eq(s.kind, "send"), eq(s.ok, true), gt(s.kz38, 0)))
+    .limit(1);
+  return gesendet !== undefined || (await ladeGezahlteSondervorauszahlungen(year, await loadDauerfrist(tx), tx)).has(year);
 }
 
 /**
@@ -75,14 +87,18 @@ export async function saveDauerfrist(actor: string, input: DauerfristInput): Pro
   if (input.sondervorauszahlung !== null && (input.sondervorauszahlung < 0 || input.sondervorauszahlung % 100 !== 0)) {
     throw new VatError("Die Sondervorauszahlung ist ein Betrag in vollen Euro, nicht negativ.");
   }
-  const values = { active: input.active, sondervorauszahlung: input.active ? input.sondervorauszahlung : null, updatedAt: new Date() };
   const speichern = async (tx: Tx) => {
+    const fromMonth = await beginnVonHand(tx, input);
+    const values = { active: input.active, sondervorauszahlung: input.active ? input.sondervorauszahlung : null, fromMonth, updatedAt: new Date() };
     // Die Sondervorauszahlung wird in der letzten Voranmeldung angerechnet, für die die Verlängerung gilt (§ 48 Abs. 4
     // UStDV). Ein Ende im Lauf des Jahres bildet Haben nicht ab; beendet würde sie aus Kz 39 und dem Vorauszahlungssoll fallen.
+    // Ohne Betrag gespeichert, weil der Beginn oder das ganze Jahr nicht mehr monatlich ist, fiele sie ebenso weg (#2788)
     const [own] = await tx.select().from(schema.vatExtensions).where(eq(schema.vatExtensions.year, input.year)).for("update");
-    if (!input.active && own?.active && (own.sondervorauszahlung ?? 0) > 0 && (await sondervorauszahlungFiled(tx, input.year))) {
+    if (values.sondervorauszahlung === null && own?.active && (own.sondervorauszahlung ?? 0) > 0 && (await sondervorauszahlungFiled(tx, input.year))) {
       throw new VatError(
-        `Für ${input.year} ist eine Sondervorauszahlung angemeldet; die Verlängerung lässt sich erst ab dem Folgejahr beenden. Endet sie im Lauf des Jahres, rechnet das Finanzamt die Sondervorauszahlung in der letzten Voranmeldung davor an.`,
+        input.active
+          ? `Für ${input.year} ist eine Sondervorauszahlung angemeldet; die letzte Voranmeldung des Jahres rechnet sie an, deshalb bleibt sie eingetragen. Wähle einen Beginn mit monatlicher Abgabe oder lass den Stand, wie er ist.`
+          : `Für ${input.year} ist eine Sondervorauszahlung angemeldet; die Verlängerung lässt sich erst ab dem Folgejahr beenden. Endet sie im Lauf des Jahres, rechnet das Finanzamt die Sondervorauszahlung in der letzten Voranmeldung davor an.`,
       );
     }
     const euerHinweis = await dauerfristEuerHinweis(tx, await loadDauerfrist(tx), { year: input.year, ...values });
@@ -108,7 +124,7 @@ export async function kz39For(period: VatPeriod, q: Db | Tx = db): Promise<Cents
 }
 
 /** Summe der Vorauszahlungen eines Jahres: je Zeitraum die zuletzt gesendete Voranmeldung, mit dem Abzug in Kz 39 */
-async function vorauszahlungen(year: number): Promise<{ kz83: Cents; kz39: Cents; periods: number }> {
+async function vorauszahlungen(year: number): Promise<{ kz83: Cents; kz39: Cents; gesendet: VatPeriod[]; mitBetrag: VatPeriod[] }> {
   const sent = await db
     .select({ month: schema.vatReturns.month, kz83: schema.vatReturns.kz83, kz39: schema.vatReturns.kz39 })
     .from(schema.vatReturns)
@@ -117,27 +133,51 @@ async function vorauszahlungen(year: number): Promise<{ kz83: Cents; kz39: Cents
   const latest = new Map<number, { kz83: Cents; kz39: Cents }>();
   for (const row of sent) if (!latest.has(row.month)) latest.set(row.month, row);
   const values = [...latest.values()];
-  return { kz83: values.reduce((s, v) => s + v.kz83, 0), kz39: values.reduce((s, v) => s + v.kz39, 0), periods: latest.size };
+  return {
+    kz83: values.reduce((s, v) => s + v.kz83, 0),
+    kz39: values.reduce((s, v) => s + v.kz39, 0),
+    gesendet: [...latest.keys()].map((month) => ({ year, month })),
+    mitBetrag: [...latest].filter(([, v]) => v.kz83 !== 0 || v.kz39 !== 0).map(([month]) => ({ year, month })),
+  };
 }
 
 export interface SondervorauszahlungVorschlag {
-  betrag: Cents;
+  /** null, wenn Voranmeldungen fehlen und keine einzige da ist: 0 € wäre dann kein Vorschlag, sondern eine Lücke */
+  betrag: Cents | null;
   vorauszahlungen: Cents;
   angerechnet: Cents;
   months: number;
-  /** Gesendete Voranmeldungen des Vorjahres; fehlen welche, ist die Summe unvollständig */
+  /** Gesendete Voranmeldungen des Vorjahres */
   periods: number;
+  /** Zeiträume des Vorjahres ab dem Beginn der Tätigkeit ohne Voranmeldung in Haben; dann ist die Summe unvollständig */
+  fehlend: VatPeriod[];
 }
 
-/** Vorschlag nach § 47 UStDV aus den gesendeten Voranmeldungen des Vorjahres; null ohne Tätigkeit im Vorjahr */
-export async function sondervorauszahlungVorschlag(year: number): Promise<SondervorauszahlungVorschlag | null> {
-  const [first] = await db.select({ date: min(schema.journalEntries.date) }).from(schema.journalEntries);
-  const start = first?.date ?? null;
-  if (!start || kalenderjahr(start) >= year) return null;
-  // Angefangene Monate zählen voll (§ 47 Abs. 2 Satz 2 UStDV)
-  const months = kalenderjahr(start) === year - 1 ? 13 - Number(start.slice(5, 7)) : 12;
-  const { kz83, kz39, periods } = await vorauszahlungen(year - 1);
-  return { betrag: sondervorauszahlung({ vorauszahlungen: kz83, angerechnet: kz39, months }), vorauszahlungen: kz83, angerechnet: kz39, months, periods };
+/**
+ * Vorschlag nach § 47 UStDV aus den gesendeten Voranmeldungen des Vorjahres; null ohne Tätigkeit im Vorjahr. Die Monate
+ * zählen ab dem Beginn der Tätigkeit (`monateMitTaetigkeit`), die fehlenden Voranmeldungen nach den Zeiträumen des Vorjahres.
+ */
+export async function sondervorauszahlungVorschlag(
+  year: number,
+  frequencies: readonly VatFrequencySetting[],
+  foundedOn: string | null,
+): Promise<SondervorauszahlungVorschlag | null> {
+  const [beginn, alle, vorjahr] = await Promise.all([beginnDerBuecher(), abgegebeneZeitraeume(), vorauszahlungen(year - 1)]);
+  const { kz83, kz39, gesendet, mitBetrag } = vorjahr;
+  // Das Gründungsdatum ist die Angabe des Nutzers zur Aufnahme der Tätigkeit: Eine Nullmeldung davor widerlegt sie nicht, nur
+  // eine Vorauszahlung, die in der Summe steckt. Ohne Gründungsdatum zählt jede Voranmeldung (Review Runde 2 #3879)
+  const abgegeben = foundedOn === null ? alle : mitBetrag;
+  const months = monateMitTaetigkeit(year, { foundedOn, ersteBuchung: beginn.date, eroeffnung: beginn.eroeffnung, abgegeben });
+  if (months === null) return null;
+  const fehlend = fehlendeVoranmeldungen(frequencies, year, months, gesendet, await kleinunternehmerAmMonatsende(), (await ladeSelbstGeschuldet()).imZeitraum);
+  return {
+    betrag: gesendet.length === 0 && fehlend.length > 0 ? null : sondervorauszahlung({ vorauszahlungen: kz83, angerechnet: kz39, months }),
+    vorauszahlungen: kz83,
+    angerechnet: kz39,
+    months,
+    periods: gesendet.length,
+    fehlend,
+  };
 }
 
 export async function dauerfristSubmissions(year: number) {
@@ -164,9 +204,13 @@ export interface DauerfristOverview {
   year: number;
   /** Abgabeart des Jahres (`dauerfristFrequency`): monatlich mit Sondervorauszahlung, vierteljährlich ohne, befreit gar nicht */
   frequency: VatFrequency;
-  /** Termin der Sondervorauszahlung, zur ersten monatlichen Voranmeldung ab dem Gründungsdatum; null ohne monatlichen Zeitraum */
+  /** Termin der Sondervorauszahlung, zur ersten monatlichen Voranmeldung ab `beginn`; null ohne monatlichen Zeitraum */
   termin: ReturnType<typeof sondervorauszahlungTermin>;
   active: boolean;
+  /** Erster Zeitraum mit Verlängerung: der eingetragene oder der eines Antrags von heute; null, wenn es für ihn zu spät ist */
+  beginn: VatPeriod | null;
+  /** Zeiträume zur Auswahl für den Eintrag von Hand, je mit dem Termin der Sondervorauszahlung bei Beginn mit ihm */
+  zeitraeume: { period: VatPeriod; fromMonth: number | null; termin: string | null }[];
   /** Eigener Eintrag für das Jahr (Antrag gesendet oder von Hand) */
   own: DauerfristSetting | null;
   /** Echt übermittelt in Haben */
@@ -175,18 +219,27 @@ export interface DauerfristOverview {
   submissions: Awaited<ReturnType<typeof dauerfristSubmissions>>;
 }
 
-/** `firma`: Bundesland für den Werktag und Gründungsdatum für den Termin der Sondervorauszahlung */
-export async function dauerfristOverview(
-  year: number,
-  frequencies: VatFrequencySetting[],
-  firma: { bundesland: Bundesland | null; foundedOn: string | null },
-): Promise<DauerfristOverview> {
-  const [settings, submissions, vorschlag] = await Promise.all([loadDauerfrist(), dauerfristSubmissions(year), sondervorauszahlungVorschlag(year)]);
+/** `firma`: Bundesland für den Werktag, Gründungsdatum für den Termin und den Vorschlag der Sondervorauszahlung; `heute` für den Beginn */
+export async function dauerfristOverview(year: number, frequencies: VatFrequencySetting[], firma: Firma, heute = today()): Promise<DauerfristOverview> {
+  const [settings, submissions, vorschlag] = await Promise.all([
+    loadDauerfrist(),
+    dauerfristSubmissions(year),
+    sondervorauszahlungVorschlag(year, frequencies, firma.foundedOn),
+  ]);
+  const { bundesland, foundedOn } = firma;
+  const beginn = await beginnNachAntrag(settings, frequencies, year, firma, heute);
+  const fromMonth = beginn && fromMonthOfPeriod(frequencies, foundedOn, beginn);
+  const termin = (ab: number | null) => sondervorauszahlungTermin(frequencies, year, bundesland, foundedOn, ab);
   return {
     year,
-    frequency: dauerfristFrequency(frequencies, year, firma.foundedOn),
-    termin: sondervorauszahlungTermin(frequencies, year, firma.bundesland, firma.foundedOn),
+    frequency: dauerfristFrequency(frequencies, year, foundedOn, fromMonth),
+    termin: termin(fromMonth),
     active: dauerfristActive(settings, year),
+    beginn,
+    zeitraeume: dauerfristZeitraeume(frequencies, year, foundedOn).map((period) => {
+      const ab = fromMonthOfPeriod(frequencies, foundedOn, period);
+      return { period, fromMonth: ab, termin: termin(ab)?.datum ?? null };
+    }),
     own: settings.find((s) => s.year === year) ?? null,
     sent: submissions.some((s) => s.kind === "send" && s.ok),
     vorschlag,
@@ -200,18 +253,26 @@ export interface DauerfristSubmitOptions {
   /** Bei monatlicher Abgabe Pflicht (volle Euro), bei vierteljährlicher leer */
   sondervorauszahlung: Cents | null;
   berichtigt: boolean;
+  /** Beginn (`VatPeriod.month`), den die Seite vor dem Senden zeigt; gilt der Antrag inzwischen ab einem anderen, geht er nicht raus */
+  gezeigterBeginn?: number | undefined;
   pin?: string;
   herstellerId?: string;
 }
 
-/** Prüft die Angaben gegen die Abgabeart des Jahres (`dauerfristFrequency`); die Meldung ist für den Nutzer */
-function antragProblem(frequency: VatFrequency, options: DauerfristSubmitOptions, sentBefore: boolean): string | null {
+/** Prüft die Angaben gegen die Abgabeart ab dem Beginn (`dauerfristFrequency`); die Meldung ist für den Nutzer */
+function antragProblem(frequency: VatFrequency, beginn: VatPeriod | null, options: DauerfristSubmitOptions, sentBefore: boolean): string | null {
   if (frequency === "keine") return `Für ${options.year} ist keine Voranmeldung eingestellt; eine Dauerfristverlängerung braucht es dann nicht.`;
+  if (!beginn) {
+    return `Für ${options.year} ist es für den Antrag zu spät: Der Termin der letzten Voranmeldung des Jahres ist vorbei (§ 48 Abs. 1 UStDV). Bestand die Verlängerung schon, trag sie unter „Außerhalb von Haben“ ein.`;
+  }
+  if (options.gezeigterBeginn !== undefined && options.gezeigterBeginn !== beginn.month) {
+    return `Der Antrag gilt inzwischen ab der Voranmeldung für ${isQuarter(beginn) ? "das " : ""}${periodLabel(beginn)}. Lade die Seite neu und prüfe die Angaben.`;
+  }
   if (frequency === "monatlich" && options.sondervorauszahlung === null) {
     return "Bei monatlicher Abgabe gehört zum Antrag die Sondervorauszahlung (§ 47 UStDV), notfalls 0 €.";
   }
   if (frequency === "vierteljaehrlich" && options.sondervorauszahlung !== null) {
-    return "Bei vierteljährlicher Abgabe gibt es keine Sondervorauszahlung; der Antrag geht ohne Betrag.";
+    return `${KEINE_BEI_VIERTELJAEHRLICH}; der Antrag geht ohne Betrag.`;
   }
   if (options.sondervorauszahlung !== null && (options.sondervorauszahlung < 0 || options.sondervorauszahlung % 100 !== 0)) {
     return "Die Sondervorauszahlung ist ein Betrag in vollen Euro, nicht negativ.";
@@ -223,7 +284,10 @@ function antragProblem(frequency: VatFrequency, options: DauerfristSubmitOptions
   return null;
 }
 
-type GesendeterAntrag = Pick<DauerfristSubmitOptions, "year" | "sondervorauszahlung" | "berichtigt">;
+type GesendeterAntrag = Pick<DauerfristSubmitOptions, "year" | "sondervorauszahlung" | "berichtigt"> & {
+  /** Beginn der Verlängerung nach dem Tag des Sendens; fehlt in Aufträgen von vor #2788, dann das ganze Jahr */
+  fromMonth?: number | null;
+};
 
 /** Der Hinweis nennt die Folge für die EÜR, wenn sich mit der Verlängerung eine Fälligkeit verschiebt */
 export const dauerfristAbgabe: Abgabeart<GesendeterAntrag, "dauerfrist"> = {
@@ -231,10 +295,10 @@ export const dauerfristAbgabe: Abgabeart<GesendeterAntrag, "dauerfrist"> = {
   titel: ({ year, sondervorauszahlung }) =>
     sondervorauszahlung === null ? `Dauerfristverlängerung ${year}` : `Dauerfristverlängerung ${year} mit Sondervorauszahlung`,
   protokollieren: async (tx, versuch) => {
-    const { year, sondervorauszahlung, berichtigt } = versuch.daten;
+    const { year, sondervorauszahlung, berichtigt, fromMonth = null } = versuch.daten;
     await tx.insert(schema.vatExtensionSubmissions).values({ year, kz38: sondervorauszahlung, berichtigt, ...protokollSpalten(versuch) });
     if (!versuch.result.ok || versuch.vorgang !== "send") return null;
-    const values = { active: true, sondervorauszahlung, updatedAt: new Date() };
+    const values = { active: true, sondervorauszahlung, fromMonth, updatedAt: new Date() };
     const hinweis = await dauerfristEuerHinweis(tx, await loadDauerfrist(tx), { year, ...values });
     await tx
       .insert(schema.vatExtensions)
@@ -246,12 +310,14 @@ export const dauerfristAbgabe: Abgabeart<GesendeterAntrag, "dauerfrist"> = {
 
 /**
  * Prüft oder übermittelt den Antrag auf Dauerfristverlängerung bzw. die Anmeldung der Sondervorauszahlung. Jeder Versuch
- * landet in vat_extension_submissions; eine erfolgreiche Echtübermittlung trägt die Verlängerung für das Jahr ein.
+ * landet in vat_extension_submissions; eine erfolgreiche Echtübermittlung trägt die Verlängerung für das Jahr ein, ab dem
+ * Zeitraum, für den der Antrag am Tag des Sendens (`heute`) noch gilt.
  */
 export async function submitDauerfrist(
   actor: string,
   client: ElsterClient,
   options: DauerfristSubmitOptions,
+  heute = today(),
 ): Promise<ElsterResult & { euerHinweis: string | null }> {
   const { hinweis, ...result } = await uebermitteln(client, {
     actor,
@@ -260,9 +326,17 @@ export async function submitDauerfrist(
     herstellerId: options.herstellerId,
     pin: options.pin,
     vorbereiten: async ({ test, herstellerId }) => {
-      const [frequencies, submissions, company] = await Promise.all([loadFrequencies(), dauerfristSubmissions(options.year), loadCompany()]);
+      const [settings, frequencies, submissions, company] = await Promise.all([
+        loadDauerfrist(),
+        loadFrequencies(),
+        dauerfristSubmissions(options.year),
+        loadCompany(),
+      ]);
+      const beginn = await beginnNachAntrag(settings, frequencies, options.year, company, heute);
+      const fromMonth = beginn && fromMonthOfPeriod(frequencies, company.foundedOn, beginn);
       const problem = antragProblem(
-        dauerfristFrequency(frequencies, options.year, company.foundedOn),
+        dauerfristFrequency(frequencies, options.year, company.foundedOn, fromMonth),
+        beginn,
         options,
         submissions.some((s) => s.kind === "send" && s.ok),
       );
@@ -279,7 +353,7 @@ export async function submitDauerfrist(
         produktVersion: PRODUKT_VERSION,
         test,
       });
-      return { xml, daten: { year: options.year, sondervorauszahlung: options.sondervorauszahlung, berichtigt: options.berichtigt } };
+      return { xml, daten: { year: options.year, sondervorauszahlung: options.sondervorauszahlung, berichtigt: options.berichtigt, fromMonth } };
     },
     abgabe: dauerfristAbgabe,
   });

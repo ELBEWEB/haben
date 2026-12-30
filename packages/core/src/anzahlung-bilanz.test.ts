@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { advanceBalanceDifference, advanceBalancePlan, type AdvanceBalanceChange, type AdvanceBalanceEvent } from "./anzahlung-bilanz.ts";
+import {
+  advanceBalanceDifference,
+  advanceBalancePlan,
+  nichtFaelligOhneKost1,
+  type AdvanceBalanceChange,
+  type AdvanceBalanceEvent,
+} from "./anzahlung-bilanz.ts";
 import { advanceVatPlan } from "./anzahlung-steuer.ts";
 import { totalsFromTaxes } from "./invoice.ts";
 import { ACCOUNTS, invoicePaymentPosting, invoiceWriteOffPosting, side, type Kontenrahmen, type PostingLine, type TaxShare } from "./posting.ts";
@@ -215,6 +221,28 @@ describe("Echte Korrektur und tatsächliche Erstattung", () => {
     expect(ledger(total, [...events, { date: "2027-02-02", paid: negative(total) }], "SKR04")).toEqual({});
   });
 
+  it("bucht einen Steuersatz, den erst die Korrektur nach der Leistung einführt, ab ihrem Tag auf der Kostenstelle (#3861)", () => {
+    // 100,00 € zu 19 % angefordert und bezahlt; die Schlussrechnung zieht sie nach der Korrektur zu 7 % ab
+    const events: AdvanceBalanceEvent[] = [
+      { date: "2026-12-01", paid: total },
+      {
+        date: "2027-01-05",
+        performance: 1,
+        erloesPositionen: [
+          { taxRate: 700, net: 10_000, kost1: "A" },
+          { taxRate: 700, net: -10_000 },
+          { taxRate: 1900, net: 10_000 },
+        ],
+      },
+      { date: "2027-01-07", correction: [...negative(total), { rate: 700, base: 10_000, tax: 700 }] },
+    ];
+    const [, leistung, korrektur] = advanceBalancePlan(total, events, "SKR03");
+    expect(balances(leistung!.lines)).toEqual({ "1710": 10_000, "8400": -10_000 });
+    expect(korrektur!.date).toBe("2027-01-07");
+    expect(balances(korrektur!.lines)).toEqual({ "1400": -1_200, "8400": 10_000, "8300": -10_000, "1766": 1_900, "1761": -700 });
+    expect(korrektur!.lines.filter((line) => line.account === "8300")).toEqual([expect.objectContaining({ credit: 10_000, kost1: "A" })]);
+  });
+
   it("bildet eine echte Zahlungsgegenzeile vor Leistung spiegelbildlich ab", () => {
     const events: AdvanceBalanceEvent[] = [
       { date: "2026-12-01", paid: total },
@@ -258,6 +286,39 @@ describe.each([
   it("nimmt eine echte Ausbuchungsgegenzeile vor Leistung samt Neutralisierung zurück", () => {
     const reversed: AdvanceBalanceEvent[] = [...settled, { date: "2026-12-03", writtenOff: negative(writtenOff), kind }];
     expect(ledger(total, reversed, frame)).toEqual({ [a.bank]: 11_662, [a.erhalteneAnzahlungen]: -9_800, [a.ust[1900]]: -1_862 });
+  });
+});
+
+describe("„Umsatzsteuer nicht fällig“ neben der Abgrenzung (#4242)", () => {
+  const kost1 = new Map([
+    [
+      1900 as const,
+      [
+        { kost1: "PV", base: 10_000, tax: 1_900 },
+        { kost1: "LEHRE", base: 1_000, tax: 190 },
+      ],
+    ],
+  ]);
+  const shares: TaxShare[] = [{ rate: 1900, base: 11_000, tax: 2_090 }];
+
+  it.each(["SKR03", "SKR04"] as const)("%s: eine Zeile je Konto ohne KOST1, die fällige Steuer behält sie", (frame) => {
+    const a = ACCOUNTS[frame];
+    const lines = nichtFaelligOhneKost1(invoicePaymentPosting(totalsFromTaxes(shares), 0, frame, "ist", shares, "regulaer", kost1), frame);
+    const nichtFaellig = lines.filter(({ account }) => account === a.ustNichtFaellig[1900]);
+    expect(nichtFaellig.map(({ debit, credit }) => [debit, credit])).toEqual([[2_090, 0]]);
+    expect(nichtFaellig[0]).not.toHaveProperty("kost1");
+    expect(lines.filter(({ account }) => account === a.ust[1900]).map(({ kost1, credit }) => [kost1, credit])).toEqual([
+      ["PV", 1_900],
+      ["LEHRE", 190],
+    ]);
+  });
+
+  it("lässt die Zeile weg, wenn sich die Beträge aufheben, und andere Zeilen unberührt", () => {
+    const konto = ACCOUNTS.SKR03.ustNichtFaellig[1900];
+    const bank = side(ACCOUNTS.SKR03.bank, 500, true, null);
+    expect(
+      nichtFaelligOhneKost1([{ ...side(konto, 190, true, null), kost1: "PV" }, bank, { ...side(konto, 190, false, null), kost1: "LEHRE" }], "SKR03"),
+    ).toEqual([bank]);
   });
 });
 

@@ -4,8 +4,9 @@ import { externeQuellen } from "./abruf-bindung.ts";
 import { accountForIban, normalizeIban } from "./accounts.ts";
 import { BankError } from "./bank-error.ts";
 import { ABGELAUFEN, abgelaufen } from "./eb-abrufstand.ts";
+import { sitzungVon } from "./eb-verbindungen.ts";
 import { accountFetchFrom, ausZustimmungenNehmen, kontenUebernehmen } from "./konto-uebernahme.ts";
-import { decrypt } from "../../crypto.ts";
+import { uebernommeneVormerkungenLoeschen, verwaisteVormerkungenLoeschen } from "./vormerkungen.ts";
 import { type Db, db, schema, type Tx } from "../../db/index.ts";
 import type { BankConnectionAccount, BankConnectionReleasedAccount } from "../../db/schema.ts";
 
@@ -42,20 +43,21 @@ export function freigegebeneKonten(accounts: EbAccount[]): { konten: BankConnect
 export const kontoname = (bank: string, konto: BankConnectionReleasedAccount) =>
   `${bank}${konto.label ? ` ${konto.label}` : ""} …${konto.iban.slice(-4)}`.slice(0, 100);
 
-/** Andere Zustimmungen bei derselben Bank: gleicher Name, gleiches Land und gleiche Art (privat oder geschäftlich) */
+/** Zustimmungen bei derselben Bank, auch `z` selbst: gleicher Name, gleiches Land und gleiche Art (privat oder geschäftlich) */
+const dieselbeBank = (z: Zustimmung, status: readonly Zustimmung["status"][]) =>
+  and(
+    eq(schema.bankConnections.aspspName, z.aspspName),
+    eq(schema.bankConnections.aspspCountry, z.aspspCountry),
+    eq(schema.bankConnections.psuType, z.psuType),
+    inArray(schema.bankConnections.status, [...status]),
+  );
+
+/** Andere Zustimmungen bei derselben Bank */
 function beiDerselbenBank(tx: Tx | Db, z: Zustimmung, status: readonly Zustimmung["status"][]) {
   return tx
     .select()
     .from(schema.bankConnections)
-    .where(
-      and(
-        eq(schema.bankConnections.aspspName, z.aspspName),
-        eq(schema.bankConnections.aspspCountry, z.aspspCountry),
-        eq(schema.bankConnections.psuType, z.psuType),
-        inArray(schema.bankConnections.status, [...status]),
-        ne(schema.bankConnections.id, z.id),
-      ),
-    );
+    .where(and(dieselbeBank(z, status), ne(schema.bankConnections.id, z.id)));
 }
 
 export type Kontowahl = { uid: string; iban: string; bezeichnung: string; gewaehlt: boolean; gesperrt: string | null };
@@ -111,13 +113,26 @@ export async function kontenwahlLaden(id: string) {
 }
 
 /**
- * Ein neuer Versuch bei derselben Bank ersetzt eine offene Wahl. Gibt ihre Sitzungen zurück, damit der Aufrufer sie nach
- * der Transaktion auch bei Enable Banking beendet.
+ * Das Ergebnis eines Versuchs ersetzt frühere ohne Konto bei derselben Bank: Hat die Bank freigegeben, eine offene Wahl und
+ * fehlgeschlagene Freigaben, sonst nur die fehlgeschlagenen (#3964). Vor der ersten Änderung in der Transaktion aufrufen, die
+ * das Ergebnis speichert: Scheitert sie, bleibt der bisherige Grund stehen. Gibt die Sitzungen der ersetzten zurück, damit der
+ * Aufrufer sie nach der Transaktion auch bei Enable Banking beendet. Hat die Bank freigegeben, gilt auch ein älterer Versuch nicht
+ * mehr, dessen Rückleitung Haben noch einlöst (#4117): Er löschte sonst die offene Wahl dieses neueren.
  */
-export async function offeneWahlErsetzen(tx: Tx, z: Zustimmung): Promise<string[]> {
-  const offen = await beiDerselbenBank(tx, z, ["wahl"]);
-  for (const o of offen) await tx.delete(schema.bankConnections).where(eq(schema.bankConnections.id, o.id));
-  return offen.flatMap((o) => (o.ciphertext ? [decrypt(o.ciphertext).toString("utf8")] : []));
+export async function fruehereVersucheErsetzen(tx: Tx, z: Zustimmung, ersetzte: readonly Zustimmung["status"][]): Promise<string[]> {
+  // Auch laufende Versuche sperren, nach `id` wie startConnection: Enden zwei gleichzeitig, wartet der zweite hier und sieht dann das Ergebnis des ersten
+  const versuche = await tx
+    .select()
+    .from(schema.bankConnections)
+    .where(dieselbeBank(z, ["wartet", "wahl", "fehler"]))
+    .orderBy(schema.bankConnections.id)
+    .for("update");
+  // Hat ein neuerer Versuch diesen schon verworfen (startConnection), steht `z` nicht mehr da und ersetzt deshalb auch nichts
+  if (!versuche.some((v) => v.id === z.id)) return [];
+  const ueberholt = (v: Zustimmung) => v.status === "wartet" && ersetzte.includes("wahl") && v.createdAt < z.createdAt;
+  const frueher = versuche.filter((v) => v.id !== z.id && (ersetzte.includes(v.status) || ueberholt(v)) && v.accounts.length === 0);
+  for (const v of frueher) await tx.delete(schema.bankConnections).where(eq(schema.bankConnections.id, v.id));
+  return frueher.flatMap(sitzungVon);
 }
 
 export type Gespeichert = {
@@ -184,6 +199,14 @@ export async function kontenSpeichern(tx: Tx, z: Zustimmung, uids: string[]): Pr
     // Ein Konto, ein Abruf: Dieselben Konten fallen aus jeder anderen Zustimmung und jeder FinTS- oder Vivid-Verbindung
     ...(await kontenUebernehmen(tx, new Set(accounts.map((a) => a.bankAccountId)), z.id)),
   ];
-  await tx.update(schema.bankConnections).set({ status: "aktiv", accounts, lastError: null }).where(eq(schema.bankConnections.id, z.id));
+  // Ein Konto ohne Abruf macht den nächsten planmäßigen gleich fällig, falls der erste scheitert (syncConnection)
+  const neuerAbruf = accounts.every((a) => a.syncedTo) ? {} : { lastSyncAt: null };
+  await tx
+    .update(schema.bankConnections)
+    .set({ status: "aktiv", accounts, lastError: null, ...neuerAbruf })
+    .where(eq(schema.bankConnections.id, z.id));
+  // Schon hier, nicht erst mit dem Abruf danach: Der kann ausbleiben
+  await verwaisteVormerkungenLoeschen(tx);
+  await uebernommeneVormerkungenLoeschen(tx, accounts, vorher);
   return { neu, nichtMehr: weg.filter((k) => abgerufen.has(k.id) && !k.excludedAt && !k.closedOn).map((k) => k.name), beenden };
 }

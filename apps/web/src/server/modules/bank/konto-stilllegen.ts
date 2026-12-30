@@ -5,8 +5,11 @@ import { withActor } from "../../db/actor.ts";
 import { bankOpenAmountSql } from "../../db/bank-open.ts";
 import { db, schema, type Tx } from "../../db/index.ts";
 import { today } from "../../today.ts";
+import type { AbrufKonto } from "../abrufprotokoll/index.ts";
+import { abrufbaresKonto } from "./abruf-bindung.ts";
 import { BankError } from "./bank-error.ts";
 import { nichtPrivat } from "./privat-kennzeichnung.ts";
+import { verwaisteVormerkungenLoeschen } from "./vormerkungen.ts";
 
 /**
  * Bankkonto stilllegen (#2899). Ein Konto, das bei der Bank aufgelöst ist, bekommt seinen letzten Tag. Anders als ein
@@ -63,6 +66,7 @@ export async function closeAccount(actor: string, input: z.input<typeof closeAcc
     if (offen > 0) throw new BankError(offenText(offen));
     // Ein stillgelegtes Konto ist nicht mehr das Standardkonto; „Bank“ zeigt wieder „Alle Konten“
     await tx.update(schema.bankAccounts).set({ closedOn, openByDefault: false }).where(eq(schema.bankAccounts.id, id));
+    await verwaisteVormerkungenLoeschen(tx);
   });
 }
 
@@ -101,6 +105,16 @@ export async function kontenOhneAbruf(): Promise<Set<string>> {
   return new Set(rows.map((r) => r.id));
 }
 
+/** Die Konten einer Verbindung, die ein Lauf abrufen soll, mit ihrem heutigen Namen für das Abrufprotokoll (#4221) */
+export async function abzurufendeKonten(konten: readonly { bankAccountId: string; name: string }[]): Promise<AbrufKonto[]> {
+  const [ohneAbruf, rows] = await Promise.all([
+    kontenOhneAbruf(),
+    db.select({ id: schema.bankAccounts.id, name: schema.bankAccounts.name }).from(schema.bankAccounts),
+  ]);
+  const namen = new Map(rows.map((r) => [r.id, r.name]));
+  return konten.filter((k) => !ohneAbruf.has(k.bankAccountId)).map((k) => ({ kontoId: k.bankAccountId, kontoName: namen.get(k.bankAccountId) ?? k.name }));
+}
+
 /** Meldung statt Abruf: Auch „Jetzt abrufen“ fragt den Anbieter eines stillgelegten Kontos nicht, kein Anlauf, kein Fehler am Zugang */
 export const keinAbrufStillgelegt = (konto: { name: string; closedOn: string }) =>
   `${konto.name} ist seit dem ${formatDate(konto.closedOn)} stillgelegt und wird nicht abgerufen. Nimm das Konto unter „Stillgelegte Konten“ wieder auf, wenn es weiterläuft.`;
@@ -108,11 +122,6 @@ export const keinAbrufStillgelegt = (konto: { name: string; closedOn: string }) 
 /** Das Konto, in das Etsy und die Stores schreiben (das älteste des Anbieters), wenn es stillgelegt ist; sonst null */
 export async function closedProviderAccount(provider: (typeof schema.bankAccounts.$inferSelect)["provider"] & string) {
   const a = schema.bankAccounts;
-  const [konto] = await db
-    .select({ name: a.name, closedOn: a.closedOn })
-    .from(a)
-    .where(and(eq(a.purpose, "zahlungsdienstleister"), eq(a.provider, provider)))
-    .orderBy(asc(a.createdAt))
-    .limit(1);
+  const [konto] = await db.select({ name: a.name, closedOn: a.closedOn }).from(a).where(abrufbaresKonto(provider)).orderBy(asc(a.createdAt)).limit(1);
   return konto?.closedOn ? { name: konto.name, closedOn: konto.closedOn } : null;
 }

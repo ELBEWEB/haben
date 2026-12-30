@@ -29,6 +29,7 @@ const felder = <T extends Table, const K extends Spalte<T>>(
 
 const ANGELEGT = "Zeitpunkt der Anlage in dieser Instanz";
 const GEAENDERT = "Zeitpunkt der letzten Änderung in dieser Instanz";
+const MARKEN_KOSTENSTELLE = "Gehört zu den Kostenstellen, die der Export nicht mitnimmt; in der neuen Instanz mit ihnen am Profil wählen";
 const ANGELEGT_VON = "Person aus dieser Instanz";
 const EINE_ZEILE = "Tabelle mit genau einer Zeile";
 
@@ -78,6 +79,8 @@ export const FELDER = {
       "skonto",
       "zahlungssatz",
       "schlusssatzAngebot",
+      "zahlungslink",
+      "zahlungslinkText",
       "belegtexte",
       "defaultFormat",
       "paymentPlanTemplates",
@@ -86,15 +89,20 @@ export const FELDER = {
       "deliveryNoteNumberFormat",
       "orderConfirmationNumberFormat",
       "invoiceCounterRunning",
+      "invoiceCounterMonthly",
       "quoteCounterRunning",
+      "quoteCounterMonthly",
       "orderConfirmationCounterRunning",
+      "orderConfirmationCounterMonthly",
       "deliveryNoteCounterRunning",
+      "deliveryNoteCounterMonthly",
       "customerNumberFormat",
       // Die Kontakte behalten ihre Kundennummern, der Zähler muss dahinter weiterlaufen
       "customerNumberNext",
       "datevBeraterNr",
       "datevMandantNr",
       "datevPersonenkontenAb",
+      "datevPersonenkontoAusNummer",
       "taxpayer",
       "privateShares",
       "dunning",
@@ -102,6 +110,7 @@ export const FELDER = {
       "navColor",
       "navLogo",
       "archiveSearch",
+      "quoteReminderDays",
       "mindestbestand",
       "liquiditaetLohn",
       "liquiditaetZahlungsverhalten",
@@ -138,11 +147,37 @@ export const FELDER = {
     },
   ),
   einrichtung: felder(schema.einrichtung, ["ausgeblendeteBereiche", "fragenAt", "offen"], { id: EINE_ZEILE, updatedAt: GEAENDERT }),
-  // Ab Version 37 (#245) mit allen Markenprofilen, je Profil Logo und Briefpapier als Datei im ZIP
+  // Ab Version 37 (#245) mit allen Markenprofilen, je Profil Logo und Briefpapier als Datei im ZIP; ab 42 mit Absender und Texten
   letterheadProfiles: felder(
     schema.letterheadProfiles,
-    ["id", "name", "isDefault", "settings", "brand", "email", "phone", "website", "bankverbindungId", "logo", "logoFormat", "background", "backgroundFormat"],
-    { logoSha256: "Ergibt sich aus der Datei", backgroundSha256: "Ergibt sich aus der Datei", updatedAt: GEAENDERT },
+    [
+      "id",
+      "name",
+      "isDefault",
+      "settings",
+      "brand",
+      "email",
+      "phone",
+      "website",
+      "bankverbindungId",
+      "mailFromAddress",
+      "mailFromName",
+      "mailReplyTo",
+      "mailTemplates",
+      "mailSignature",
+      "belegtexte",
+      "logo",
+      "logoFormat",
+      "background",
+      "backgroundFormat",
+    ],
+    {
+      defaultKost1Id: MARKEN_KOSTENSTELLE,
+      defaultKost2Id: MARKEN_KOSTENSTELLE,
+      logoSha256: "Ergibt sich aus der Datei",
+      backgroundSha256: "Ergibt sich aus der Datei",
+      updatedAt: GEAENDERT,
+    },
   ),
   customFonts: felder(schema.customFonts, ["filename", "font"], {
     id: "Bekommt in der neuen Instanz eine neue ID; nichts verweist darauf",
@@ -154,6 +189,7 @@ export const FELDER = {
   }),
   belegLayouts: felder(schema.belegLayouts, ["id", "name", "art", "source", "schemaVersion", "packages"], {
     sha256: "Ergibt sich aus dem Quelltext",
+    selfDescription: "Ergibt sich beim Import oder mit „Pakete neu laden“ aus dem Quelltext",
     approvedSha256: "Ergibt sich beim Import aus dem Quelltext; die Pakete lädt man in der neuen Instanz auf Klick nach, wie nach einem Restore",
     createdAt: ANGELEGT,
     updatedAt: GEAENDERT,
@@ -173,12 +209,19 @@ export const FELDER = {
       "taxRate",
       "priceIncludesTax",
       "arbeitskosten",
+      "arbeitsanteilProzent",
+      "arbeitsanteilBetrag",
+      "requiredFields",
       "note",
       "sevdeskId",
       "lexofficeId",
       "archivedAt",
     ],
-    { createdAt: ANGELEGT, updatedAt: GEAENDERT },
+    {
+      imageSha256: "Die Datei liegt im Dokumentenspeicher; mit den Bildern eines ganzen Katalogs würde das ZIP zu groß",
+      createdAt: ANGELEGT,
+      updatedAt: GEAENDERT,
+    },
   ),
   bankverbindungen: felder(schema.bankverbindungen, ["id", "bezeichnung", "iban", "bic", "bank", "kontoinhaber"], { createdAt: ANGELEGT }),
   contacts: felder(
@@ -204,8 +247,12 @@ export const FELDER = {
       "kommunikation",
       "ustId",
       "iban",
+      "bankverbindungen",
       "leitwegId",
       "unsereLieferantennummer",
+      "anrede",
+      "buyerOrderReference",
+      "contractReference",
       "defaultFormat",
       "paymentTermDays",
       "skonto",
@@ -213,6 +260,9 @@ export const FELDER = {
       "language",
       "taxTreatment",
       "taxExemption",
+      "eInvoiceExemption",
+      "kundenart",
+      "paymentReminders",
       // Herkunft aus einem Umzug: Holt die neue Instanz das Archiv aus demselben Programm, findet sie den Kontakt wieder
       "lexofficeId",
       "sevdeskId",
@@ -229,11 +279,21 @@ export const FELDER = {
     ],
     { version: "Zählt die Fassungen für festgeschriebene Belege dieser Instanz, beginnt neu", createdAt: ANGELEGT, updatedAt: GEAENDERT },
   ),
-  contactPersons: felder(schema.contactPersons, ["id", "contactId", "name", "email", "telefon", "funktion", "anrede", "isDefault", "deactivatedAt"], {
+  contactPersons: felder(
+    schema.contactPersons,
+    ["id", "contactId", "name", "email", "telefon", "funktion", "abteilung", "anrede", "isDefault", "deactivatedAt"],
+    {
+      createdBy: ANGELEGT_VON,
+      createdAt: ANGELEGT,
+    },
+  ),
+  contactNotes: felder(schema.contactNotes, ["contactId", "text", "source", "externalId", "createdAt", "updatedAt"], {
+    id: "Vergibt die neue Instanz",
     createdBy: ANGELEGT_VON,
-    createdAt: ANGELEGT,
+    updatedBy: ANGELEGT_VON,
+    auditZufall: "Vergibt die neue Instanz bei jeder Änderung neu",
   }),
-  textBlocks: felder(schema.textBlocks, ["id", "name", "kind", "text", "contactId", "standardFuer", "archivedAt"], {
+  textBlocks: felder(schema.textBlocks, ["id", "name", "kind", "text", "contactId", "standardFuer", "letterheadProfileId", "sevdeskId", "archivedAt"], {
     createdAt: ANGELEGT,
     updatedAt: GEAENDERT,
   }),
@@ -244,7 +304,19 @@ export const FELDER = {
   }),
   mailSettings: felder(
     schema.mailSettings,
-    ["fromAddress", "fromName", "replyTo", "reminderTo", "remindersEnabled", "reminderDays", "templates", "namedTemplates", "pruefwertMail"],
+    [
+      "fromAddress",
+      "fromName",
+      "replyTo",
+      "reminderTo",
+      "remindersEnabled",
+      "reminderDays",
+      "templates",
+      "namedTemplates",
+      "signature",
+      "signatureLogo",
+      "pruefwertMail",
+    ],
     {
       id: EINE_ZEILE,
       transport: "Zugang zum Versand, in der neuen Instanz neu einrichten",
@@ -260,6 +332,7 @@ export const FELDER = {
       graphMailbox: "Zugang zum Versand",
       sentFolder: "Zugang zum Versand: Ordner im Postfach dieses Zugangs",
       imapHost: "Zugang zum Versand",
+      bounceCheck: "Zugang zum Versand: Suche im Postfach dieses Zugangs",
       updatedAt: GEAENDERT,
     },
   ),
@@ -270,10 +343,10 @@ export const FELDER = {
   }),
   customPages: felder(schema.customPages, ["name", "url", "position", "openMode"], { id: "Nichts verweist darauf", createdAt: ANGELEGT, updatedAt: GEAENDERT }),
   // Fragt die Einrichtung ab; ohne ihn stünde die neue Instanz ohne Rückfrage auf „monatlich“
-  vatFrequencies: felder(schema.vatFrequencies, ["year", "fromMonth", "frequency"], { updatedAt: GEAENDERT }),
+  vatFrequencies: felder(schema.vatFrequencies, ["year", "fromMonth", "frequency", "zmJaehrlich"], { updatedAt: GEAENDERT }),
   procedureDetails: felder(
     schema.procedureDetails,
-    ["verantwortlich", "datensicherung", "aufbewahrungsort", "papierbelege", "serverbetrieb", "schluesselablage", "ergaenzungen"],
+    ["verantwortlich", "datensicherung", "aufbewahrungsort", "papierbelege", "kasse", "serverbetrieb", "schluesselablage", "ergaenzungen"],
     { id: EINE_ZEILE, updatedAt: GEAENDERT },
   ),
 } as const;

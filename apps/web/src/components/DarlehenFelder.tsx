@@ -9,7 +9,8 @@ export interface DarlehenWahl {
 }
 
 export interface DarlehenOptionen {
-  loans: { value: string; label: string }[];
+  /** Mit der Vorgabe der Kostenstellen am Darlehen (#3672) */
+  loans: { value: string; label: string; defaultKost1Id: string | null; defaultKost2Id: string | null }[];
   loanParts: { value: DarlehenTeil; label: string }[];
 }
 
@@ -21,7 +22,7 @@ export function darlehenWahlFuer(options: DarlehenOptionen, amount: number): Dar
 const WIRKUNG: Record<DarlehenTeil, string> = {
   auszahlung: "Erfolgsneutral: Bank an Darlehen, der Bestand steigt.",
   tilgung: "Erfolgsneutral: Darlehen an Bank, der Bestand sinkt; höchstens bis zum Bestand.",
-  zins: "Aufwand und in der EÜR Schuldzinsen; das Konto richtet sich nach der Verwendung des Darlehens.",
+  zins: "Aufwand und in der EÜR Schuldzinsen; das Konto richtet sich nach den Angaben am Darlehen.",
   gebuehr: "Kreditprovisionen und Verwaltungskostenbeiträge; in der EÜR bei den Schuldzinsen.",
 };
 

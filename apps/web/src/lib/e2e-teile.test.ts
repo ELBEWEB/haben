@@ -10,6 +10,7 @@ import {
   NACHTLAUF_TEILE,
   portFuer,
   projekteAusAufruf,
+  STORES_PORT,
 } from "../../e2e/durchlaeufe.ts";
 import * as durchlaeufe from "../../e2e/durchlaeufe.ts";
 import {
@@ -53,16 +54,18 @@ describe("E2E-Teile", () => {
   });
 
   it("belegt über E2E_PORT nicht mehr Ports, als Skill checks parallelen Agenten zuteilt", () => {
-    // Agenten nehmen 4100, 4300, … und verlassen sich auf die Zahl im Skill. Schon ab 116 träfe ein Port ab dem Standard 3100
-    // die festen Ports der SSO-Specs (3216 bis 3221, playwright.sso-only.config.ts)
+    // Agenten nehmen 4100, 4300, … und verlassen sich auf die Zahl im Skill. Abstand 116 bis 123 träfe ab dem Standard 3100
+    // die festen Ports der SSO-Specs (3216 bis 3223, playwright.sso-only.config.ts), ab 200 den nächsten Agenten
     const skill = readFileSync(new URL("../../../../.agents/skills/checks/SKILL.md", import.meta.url), "utf8");
     const bis = Number(skill.match(/`E2E_PORT` belegt bis zu (\d+) Ports darüber/)?.[1]);
     const nachgebaut = Object.entries(durchlaeufe).flatMap(([name, port]) =>
       name.endsWith("_PORT") && typeof port === "number" ? [port - durchlaeufe.PORT] : [],
     );
     expect(nachgebaut.length).toBeGreaterThan(0);
-    expect(Math.max(...Object.values(DURCHLAEUFE), ...nachgebaut)).toBe(bis);
-    expect(bis).toBeLessThan(116);
+    const belegt = [...Object.values(DURCHLAEUFE), ...nachgebaut];
+    expect(Math.max(...belegt)).toBe(bis);
+    expect(bis).toBeLessThan(200);
+    expect(belegt.filter((abstand) => abstand >= 116 && abstand <= 123)).toEqual([]);
   });
 
   it("nimmt jeden Durchlauf und „ohne-daten“ in einen Teil, jede Gruppe von „mit-daten“ in genau einen mit „grundbestand“", () => {
@@ -144,6 +147,8 @@ describe("E2E-Teile", () => {
     const voll = readFileSync(new URL("../../../../.github/workflows/ci-voll.yml", import.meta.url), "utf8");
     for (const teil of Object.keys(NACHTLAUF_TEILE)) expect(voll, teil).toContain(`E2E_TEIL: ${teil}`);
     expect(voll).toContain('E2E_VOLL: "1"');
+    // Alle Kombinationen (e2e/nacht.ts) laufen in der Barrierefreiheit und in jedem Teil des Nachtlaufs
+    expect(voll.match(/E2E_NACHT: "1"/g)).toHaveLength(2);
     // Der vorab übersetzte Server läuft durch dieselben Teile und die SSO-Specs, sonst fielen Projekte still heraus
     expect(voll).toContain(`teil: [${matrixTeile().join(", ")}, sso]`);
     expect(voll).toContain(`format('{0}/${anzahl}', matrix.teil)`);
@@ -205,7 +210,7 @@ describe("Schätzung eines Teils (e2e/zuschnitt.ts)", () => {
     projekte: { rechnungen: messung(20), "rechnungen-kontakte": messung(100), gmbh: messung(50), steuerbefreiung: messung(80), "ohne-daten": messung(80, 40) },
     mitDaten: {},
   };
-  const leer = { "mit-daten": [], "mit-daten-2": [], "mit-daten-3": [] };
+  const leer = { "mit-daten": [], "mit-daten-2": [], "mit-daten-3": [], "mit-daten-4": [], "mit-daten-5": [] };
 
   it("teilt eine Messung in so viele Stränge, wie Tests gleichzeitig liefen, höchstens vier", () => {
     expect(straenge(messung(100))).toEqual([100]);
@@ -294,6 +299,17 @@ describe("Webserver aus playwright.config.ts", () => {
     return [config.webServer ?? []].flat().map((server) => Number(new URL(server.url!).port));
   };
 
+  /** Die Umgebungen aller Server eines Laufs ohne `--project` */
+  const alleServer = async () => {
+    process.argv = ["bun", "playwright", "test"];
+    vi.resetModules();
+    const { default: config } = await import("../../playwright.config.ts");
+    const [erster] = [config.webServer ?? []].flat();
+    const server = JSON.parse(erster?.env?.E2E_SERVER ?? "[]") as Record<string, string>[];
+    expect(server).toHaveLength(Object.keys(DURCHLAEUFE).length + 1);
+    return server;
+  };
+
   it("nur die Server des Durchlaufs und seiner Abhängigkeit", async () => {
     expect(await ports("--project=rechnungen-kontakte")).toEqual([portFuer("rechnungen"), portFuer("rechnungen-kontakte")]);
   });
@@ -324,6 +340,21 @@ describe("Webserver aus playwright.config.ts", () => {
     expect(erster?.env?.E2E_SERVER_PID).toBeTruthy();
     // Das Zeitlimit des ersten deckt auch das Vorbereiten aller Datenbanken
     expect(erster?.timeout).toBe(180_000 + datenbanken.length * 5_000);
+  });
+
+  it("lenkt Google Play und App Store Connect an jedem Server auf den Nachbau, damit kein Test Google oder Apple fragt (#2099)", async () => {
+    for (const umgebung of await alleServer())
+      for (const name of ["GOOGLE_PLAY_TOKEN_URL", "GOOGLE_PLAY_STORAGE_URL", "APP_STORE_CONNECT_URL"])
+        expect(umgebung[name] && new URL(umgebung[name]).origin, `${name} auf Port ${umgebung.PORT}`).toBe(`http://127.0.0.1:${STORES_PORT}`);
+  });
+
+  it("lenkt Enable Banking an jedem Server auf einen Nachbau, „eb-kontenwahl“ und „enablebanking-abruf“ auf je einen eigenen (#2099)", async () => {
+    const eigene = new Map([
+      [portFuer("eb-kontenwahl"), durchlaeufe.EB_KONTENWAHL_PORT],
+      [portFuer("enablebanking-abruf"), durchlaeufe.EB_ABRUF_PORT],
+    ]);
+    for (const { PORT, ENABLE_BANKING_API_URL } of await alleServer())
+      expect(ENABLE_BANKING_API_URL, `Server auf Port ${PORT}`).toBe(`http://127.0.0.1:${eigene.get(Number(PORT)) ?? durchlaeufe.ENABLE_BANKING_PORT}`);
   });
 
   it("nur der Hauptserver für mit-daten", async () => {

@@ -92,19 +92,24 @@ describe.skipIf(!testDatabaseUrl)("Ansprechpartner am Kontakt (Postgres, #424)",
     await expect(persons.deleteContactPerson(actor, mara)).rejects.toThrow("Ansprechpartner nicht gefunden.");
   });
 
-  const belegMit = (tabelle: "invoices" | "quotes", id: string | null) =>
-    tabelle === "invoices"
-      ? sql`insert into invoices (contact_id, contact_person_id, issue_date, due_date) values (${contactId}, ${id}, '2026-01-10', '2026-01-24')`
-      : sql`insert into quotes (contact_id, contact_person_id, issue_date, valid_until) values (${contactId}, ${id}, '2026-01-10', '2026-01-24')`;
+  const belegMit = (tabelle: "invoices" | "quotes" | "recurring_invoices", id: string | null) =>
+    ({
+      invoices: () => sql`insert into invoices (contact_id, contact_person_id, issue_date, due_date) values (${contactId}, ${id}, '2026-01-10', '2026-01-24')`,
+      quotes: () => sql`insert into quotes (contact_id, contact_person_id, issue_date, valid_until) values (${contactId}, ${id}, '2026-01-10', '2026-01-24')`,
+      recurring_invoices: () => sql`insert into recurring_invoices (name, contact_id, contact_person_id, lines, recurrence, anchor_day, next_date)
+        values ('Wartung', ${contactId}, ${id}, '[]', 'P1M', 1, '2026-01-01')`,
+    })[tabelle]();
 
-  it.each(["invoices", "quotes"] as const)(
-    "löscht keine Person, die schon ein Entwurf in %s nennt, auch nicht an der Anwendung vorbei (#3832)",
+  it.each(["invoices", "quotes", "recurring_invoices"] as const)(
+    "löscht keine Person, die schon ein Entwurf oder eine Vorlage in %s nennt, auch nicht an der Anwendung vorbei (#3832, #3465)",
     async (tabelle) => {
       const mara = await persons.createContactPerson(actor, contactId, person());
       const frei = await persons.createContactPerson(actor, contactId, person({ name: "Jonas Muster" }));
       await belegMit(tabelle, mara);
       expect(await persons.contactPersonsInUse([mara, frei])).toEqual(new Set([mara]));
-      await expect(persons.deleteContactPerson(actor, mara)).rejects.toThrow(/steht auf einem Angebot oder einer Rechnung.*deaktivieren/);
+      await expect(persons.deleteContactPerson(actor, mara)).rejects.toThrow(
+        /steht auf einem Angebot, einer Rechnung oder in der Vorlage einer wiederkehrenden Rechnung.*deaktivieren/,
+      );
       await expect(sql`delete from contact_persons where id = ${mara}`).rejects.toThrow(/foreign key/);
       expect(await persons.listContactPersons(contactId)).toHaveLength(2);
     },
@@ -127,7 +132,7 @@ describe.skipIf(!testDatabaseUrl)("Ansprechpartner am Kontakt (Postgres, #424)",
       });
       expect(fertig).toBe(false);
     });
-    expect(String(await loeschen)).toMatch(/steht auf einem Angebot oder einer Rechnung/);
+    expect(String(await loeschen)).toMatch(/steht auf einem Angebot, einer Rechnung/);
     expect(await persons.listContactPersons(contactId)).toHaveLength(1);
   });
 
@@ -176,6 +181,17 @@ describe.skipIf(!testDatabaseUrl)("Ansprechpartner am Kontakt (Postgres, #424)",
     });
     expect(await persons.ansprechpartnerSnapshot(db, knapp)).toEqual({ name: "Jonas Muster" });
     expect(await persons.ansprechpartnerSnapshot(db, null)).toBeUndefined();
+  });
+
+  it("Abteilung (#3958): getrimmt, höchstens 100 Zeichen, ohne Angabe leer; die Funktion bleibt daneben, wie sie ist", async () => {
+    const db = (await import("../../db/index.ts")).db;
+    const mara = await persons.createContactPerson(actor, contactId, person());
+    expect((await persons.listContactPersons(contactId)).map((p) => [p.funktion, p.abteilung])).toEqual([["Einkauf", ""]]);
+    expect(await persons.ansprechpartnerSnapshot(db, mara)).not.toHaveProperty("abteilung");
+
+    await persons.updateContactPerson(actor, mara, person({ funktion: "Leitung", abteilung: " Einkauf " }));
+    expect(await persons.ansprechpartnerSnapshot(db, mara)).toMatchObject({ funktion: "Leitung", abteilung: "Einkauf" });
+    await expect(persons.updateContactPerson(actor, mara, person({ abteilung: "x".repeat(101) }))).rejects.toThrow();
   });
 
   // Persönliche Anrede (#3129): Freitext je Person, leer ohne Angabe, nur im Snapshot, wenn gesetzt
@@ -331,5 +347,16 @@ describe.skipIf(!testDatabaseUrl)("Ansprechpartner am Kontakt (Postgres, #424)",
     expect(fehler).toEqual([]);
     // Der zweite Vorgang kommt danach: Er speichert Jonas ohne Standard, Mara bekommt ihn nicht zurück
     expect(await standard()).toEqual([]);
+  });
+
+  it("Standard: eine neue Person verklemmt sich nicht mit einem Export, der dem Kontakt seine Nummer gibt (#4049)", async () => {
+    const { vergibPersonenkonten } = await import("./personenkonten-vergabe.ts");
+    const fehler = await sperrtest(sql).gleichzeitig(
+      (halter) => halter`select id from company where id = 1 for update`,
+      () => vergibPersonenkonten(actor, [{ contactId, rolle: "debitor" }]),
+      () => persons.createContactPerson(actor, contactId, person({ isDefault: true })),
+    );
+    expect(fehler).toEqual([]);
+    expect((await persons.listContactPersons(contactId)).map((p) => [p.name, p.isDefault])).toEqual([["Mara Beispiel", true]]);
   });
 });

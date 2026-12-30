@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { companyFilename, fileSafe, invoiceFilename } from "./dateiname.ts";
+import { companyFilename, fileSafe, invoiceFilename, namePart } from "./dateiname.ts";
 
 /** Dateinamen der festgeschriebenen Rechnung in E-Mail und Download (#2400) */
 
@@ -39,6 +39,11 @@ describe("Dateiname einer festgeschriebenen Rechnung", () => {
     expect(fileSafe("Partial invoice")).toBe("Partial-invoice");
     expect(fileSafe("RE // 2026")).toBe("RE-2026");
   });
+
+  it("lässt Steuer- und Richtungszeichen weg, die im Dateinamen eine andere Endung vortäuschen", () => {
+    expect(invoiceFilename({ ...rechnung, number: "RE-1\u202efdp\u2066\u200f\u0007" }, "pdf")).toBe("Rechnung-RE-1fdp.pdf");
+    expect(companyFilename("Angebot-AN-1", "Muster\u202e GmbH", "pdf")).toBe("Angebot-AN-1-Muster-GmbH.pdf");
+  });
 });
 
 describe("Dateiname mit dem Betrieb (#2535)", () => {
@@ -70,6 +75,10 @@ describe("Dateiname mit dem Betrieb (#2535)", () => {
     expect(companyFilename("Lieferschein-LS/2026/1", "Muster GmbH", "pdf")).toBe("Lieferschein-LS-2026-1-Muster-GmbH.pdf");
   });
 
+  it("benennt auch eine CSV, Umlaute am Anfang bleiben", () => {
+    expect(companyFilename("EÜR-2026", "Käthe Groß e.K.", "csv")).toBe("EÜR-2026-Käthe-Groß-e.K.csv");
+  });
+
   const bytes = (text: string) => new TextEncoder().encode(text).length;
 
   it("kürzt den Betrieb, bis der ganze Name in 200 Byte passt", () => {
@@ -95,5 +104,39 @@ describe("Dateiname mit dem Betrieb (#2535)", () => {
     const name = companyFilename(`Rechnung-${"ö".repeat(300)}`, "Muster GmbH", "xml");
     expect(bytes(name)).toBeLessThanOrEqual(200);
     expect(name).toMatch(/^Rechnung-ö+\.xml$/);
+  });
+});
+
+describe("Name einer Person im Dateinamen (#2535)", () => {
+  it.each([
+    ["Erika Muster", "Erika-Muster"],
+    ["Groß-Müller Jörg (jun.)", "Groß-Müller-Jörg-jun"],
+    ["’t Hooft Jan", "t-Hooft-Jan"],
+    ["  Dr. Erika   Muster ", "Dr-Erika-Muster"],
+    ["Erika Muster 2", "Erika-Muster-2"],
+    // Eine römische Zwei als ein Zeichen zählt als Ziffer und bleibt, wie sie ist
+    ["Erika Muster Ⅱ.", "Erika-Muster-Ⅱ"],
+    ['Max"; filename="../x.exe\r\nSet-Cookie: a=1', "Max-filename-x-exe-Set-Cookie-a-1"],
+    ["..\\..\\Muster%0d%0aX: 1", "Muster-0d-0aX-1"],
+    ["", ""],
+    ["„…“ --", ""],
+  ])("nimmt aus %j nur Buchstaben und Ziffern, mit „-“ verbunden", (name, part) => {
+    expect(namePart(name)).toBe(part);
+  });
+
+  it.each([
+    // Aus macOS kopiert ist „ä“ oft „a“ mit einem eigenen Zeichen für die Punkte
+    ["zerlegter Umlaut", "Ka\u0308the Mu\u0308ller", "K\u00e4the-M\u00fcller"],
+    ["fertiger Umlaut", "K\u00e4the M\u00fcller", "K\u00e4the-M\u00fcller"],
+    ["zwei Zeichen an einem Buchstaben", "Nguye\u0302\u0303n", "Nguy\u1ec5n"],
+    // Für O mit Punkt unten und Gravis gibt es kein fertiges Zeichen: Der Gravis bleibt am Buchstaben
+    ["ohne fertiges Zeichen", "O\u0323\u0300s\u0323un Ade\u0301", "\u1ecc\u0300\u1e63un-Ad\u00e9"],
+    ["Vokalzeichen einer anderen Schrift", "\u0928\u092e\u093f\u0924\u093e", "\u0928\u092e\u093f\u0924\u093e"],
+    // „Singh“: zwei Zeichen hintereinander am ersten Buchstaben
+    ["zwei Vokalzeichen an einem Buchstaben", "\u0938\u093f\u0902\u0939", "\u0938\u093f\u0902\u0939"],
+    // Ohne Buchstaben davor gehört das Zeichen zu keinem Namen
+    ["nach einem Symbol", "\u2764\ufe0f Erika \u0308Muster", "Erika-Muster"],
+  ])("lässt Buchstaben mit Akzent ganz: %s", (_, name, part) => {
+    expect(namePart(name)).toBe(part);
   });
 });

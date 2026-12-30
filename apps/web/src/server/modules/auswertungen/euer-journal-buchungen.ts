@@ -4,11 +4,14 @@ import {
   isSaldenvortrag,
   istDatevSteuerkonto,
   istOffenerPostenKonto,
+  mitFaelligerUst,
   ustVerrechnungskonten,
   type EuerAusJournal,
   type EuerJournalZeile,
   type Kontenrahmen,
+  type TaxShare,
   resolveOwnAccount,
+  zeilenImKontenrahmen,
 } from "@haben/core";
 import { and, asc, type Column, desc, eq, inArray, lt, sql, type SQL } from "drizzle-orm";
 import { schema, type Db, type Tx } from "../../db/index.ts";
@@ -32,8 +35,23 @@ export interface Buchung {
   zeilen: Zeile[];
   /** Position der Buchung im Audit-Log: daran richtet sich die Reihenfolge von Zahlungen und Verrechnungen (#877) */
   position?: number;
+  /** Ausgleich einer Rechnung: sein gespeicherter Anteil (tax_shares); fehlt ohne Anteil zu dieser Rechnung */
+  anteile?: readonly TaxShare[];
+  /** Ausgleich einer Rechnung: der Zeitpunkt seines Schritts; eine Zahlung und der mit ihr ausgebuchte Rest haben denselben */
+  schritt?: string;
+  /** Bei ihrer Buchung stand eine Korrektur offen. Der Zahlungsanteil kann sie schon berücksichtigen (#3962). */
+  offeneKorrektur?: boolean;
   /** Datum im Journal, wenn die EÜR die Buchung an einem anderen Tag zählt (verschobeneBuchungen); sonst gleich `date` */
   buchungsdatum?: string;
+}
+
+/**
+ * Dieselben Zeilen mit den Konten des Kontenrahmens `kr`: Nach einem Wechsel zum Jahreswechsel buchen Korrektur, Aufhebung und
+ * Storno zu einer alten Rechnung im neuen Rahmen. Lässt sich ein Konto nicht eindeutig übertragen, bleibt alles, wie es ist.
+ */
+export function imKontenrahmen<T extends { kontenrahmen: Kontenrahmen; zeilen: Zeile[] }>(kr: Kontenrahmen, von: T): T {
+  const zeilen = von.kontenrahmen === kr ? null : zeilenImKontenrahmen(von.kontenrahmen, kr, von.zeilen);
+  return zeilen ? { ...von, kontenrahmen: kr, zeilen } : von;
 }
 
 /**
@@ -48,14 +66,20 @@ export type EuerBeitraege = (
   beitrag: EuerAusJournal,
 ) => void;
 
-/** Meldet die Wirkung einer Buchung dem Sammler der BWA, falls es einen gibt, mit ihrem Ausgleich; gibt sie unverändert zurück */
+/**
+ * Meldet die Wirkung einer Buchung dem Sammler der BWA, falls es einen gibt, mit ihrem Ausgleich und der Umsatzsteuer auf dem Konto der
+ * fälligen Steuer (mitFaelligerUst); gibt sie unverändert zurück
+ */
 export function melden(
   beitraege: EuerBeitraege | undefined,
   b: Buchung,
   ziel: { invoiceId: string | null; documentId: string | null } | undefined,
   beitrag: EuerAusJournal,
 ): EuerAusJournal {
-  beitraege?.({ ...b, invoiceId: ziel?.invoiceId ?? null, documentId: ziel?.documentId ?? null }, beitrag);
+  beitraege?.(
+    { ...b, invoiceId: ziel?.invoiceId ?? null, documentId: ziel?.documentId ?? null },
+    beitrag.konten ? { ...beitrag, konten: mitFaelligerUst(beitrag.konten) } : beitrag,
+  );
   return beitrag;
 }
 
@@ -89,6 +113,28 @@ function zusammenfassen(erste: Zeile, weitere: Zeile) {
   if (erste.kostenanteile || weitere.kostenanteile) erste.kostenanteile = [...teile(erste), ...teile(weitere)];
   erste.debit += weitere.debit;
   erste.credit += weitere.credit;
+}
+
+/**
+ * Zeilen auf dem Konto der Elternkategorie (#270), Teile mit derselben `euerGruppierung` zu einer zusammengefasst. Erst das Konto,
+ * dann das Zusammenfassen: Sonst bliebe ein Erlös auf eingebautem und eigenem Konto geteilt, und der Rundungscent einer
+ * Teilzahlung ginge auf eine andere Zeile (#1281).
+ */
+function zusammengefasst(b: Buchung, eigene: Parameters<typeof resolveOwnAccount>[2], gruppierungen: ReadonlyMap<Zeile, number>): Zeile[] {
+  const gruppen = new Map<string, Zeile>();
+  return b.zeilen.flatMap((zeile) => {
+    const z = { ...zeile, account: resolveOwnAccount(b.kontenrahmen, zeile.account, eigene) };
+    const gruppierung = gruppierungen.get(zeile);
+    if (gruppierung === undefined) return [z];
+    const key = JSON.stringify([gruppierung, z.account, z.taxCode]);
+    const erste = gruppen.get(key);
+    if (!erste) {
+      gruppen.set(key, z);
+      return [z];
+    }
+    zusammenfassen(erste, z);
+    return [];
+  });
 }
 
 /** Text nach Zeichencode, damit die Reihenfolge nicht von der Sortierregel der Datenbank abhängt */
@@ -144,7 +190,7 @@ export async function buchungen(q: Db | Tx, where: SQL | undefined, mitKostenste
   const kontenDerGegenbuchung = new Map<string, string[]>();
   // Kostenstellen teilen Buchungszeilen für Journal und DATEV. Für die EÜR bleiben diese Centbeträge vor der Rundung
   // einer Teilzahlung oder der 70-%-Grenze der Bewirtung in derselben ursprünglichen Zeile.
-  const gruppen = new Map<string, Zeile>();
+  const gruppierungen = new Map<Zeile, number>();
   for (const r of rows) {
     // Beim Vergleich mit dem ursprünglichen Kontenrahmen zählt jede tatsächlich gebuchte Zeile.
     if (r.reversesId) {
@@ -170,15 +216,7 @@ export async function buchungen(q: Db | Tx, where: SQL | undefined, mitKostenste
     if (mitKostenstellen && (r.kost1 !== null || r.kost2 !== null)) {
       z.kostenanteile = [{ kost1: r.kost1, kost2: r.kost2, betrag: r.debit - r.credit }];
     }
-    if (r.euerGruppierung !== null) {
-      const key = JSON.stringify([r.id, r.euerGruppierung, r.account, r.taxCode]);
-      const erste = gruppen.get(key);
-      if (erste) {
-        zusammenfassen(erste, z);
-        continue;
-      }
-      gruppen.set(key, z);
-    }
+    if (r.euerGruppierung !== null) gruppierungen.set(z, r.euerGruppierung);
     b.zeilen.push(z);
   }
   await gleicheAlteGegenbuchungenAb(q, byId, kontenDerGegenbuchung);
@@ -186,8 +224,7 @@ export async function buchungen(q: Db | Tx, where: SQL | undefined, mitKostenste
   const eigene = new Map<Kontenrahmen, Awaited<ReturnType<typeof loadOwnAccountParents>>>();
   for (const b of byId.values()) {
     if (!eigene.has(b.kontenrahmen)) eigene.set(b.kontenrahmen, await loadOwnAccountParents(b.kontenrahmen, q));
-    const parents = eigene.get(b.kontenrahmen)!;
-    if (parents.size > 0) b.zeilen = b.zeilen.map((z) => ({ ...z, account: resolveOwnAccount(b.kontenrahmen, z.account, parents) }));
+    b.zeilen = zusammengefasst(b, eigene.get(b.kontenrahmen)!, gruppierungen);
   }
   return [...byId.values()];
 }
@@ -220,11 +257,13 @@ async function gleicheAlteGegenbuchungenAb(q: Db | Tx, byId: ReadonlyMap<string,
   }
 }
 
+/** Importierte Buchung, die nur Bestände vorträgt: gegen ein Saldenvortragskonto (9000 bis 9009) und ohne Erfolgskonto */
+export const istImportVortrag = (b: Buchung): boolean =>
+  b.sourceType === "import" && b.zeilen.some((z) => isSaldenvortrag(z.account)) && b.zeilen.every((z) => carriesForward(b.kontenrahmen, z.account));
+
 /** Vorgetragene Umsatzsteuersalden sind keine Zahlung. Ein offener Posten derselben Buchung bleibt für seinen Ausgleich erhalten. */
 export function ohneVorgetrageneUst(b: Buchung): Zeile[] {
-  if (b.sourceType !== "import" || !b.zeilen.some((z) => isSaldenvortrag(z.account)) || !b.zeilen.every((z) => carriesForward(b.kontenrahmen, z.account))) {
-    return b.zeilen;
-  }
+  if (!istImportVortrag(b)) return b.zeilen;
   const abrechnung = ustVerrechnungskonten(b.kontenrahmen);
   return b.zeilen.filter((z) => !abrechnung.includes(z.account) && !istDatevSteuerkonto(b.kontenrahmen, z.account));
 }

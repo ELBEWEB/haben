@@ -5,7 +5,7 @@ import { bankDuplicateConfirmedSql, bankDuplicatePendingSql, bankNeutralizedSql,
 import { db, schema } from "../../db/index.ts";
 import { firstHits, partsFor, runSearchParts, searchPart } from "../../db/search-parts.ts";
 import { suchformIlike, suchformMuster } from "../../db/volltext.ts";
-import { bestaende } from "./darlehen.ts";
+import { mitBestand } from "./darlehen-bestand.ts";
 
 export interface BankTransactionHit {
   id: string;
@@ -42,14 +42,16 @@ function transactionHint(tx: {
   return tx.amount < 0 ? "belegFehlt" : "offen";
 }
 
+/** Spalten, die Suche und Filter eines Umsatzes lesen; gebuchte und vorgemerkte (#1394) haben dieselben */
+export type UmsatzSpalten = Record<"bookingDate" | "amount" | "counterpartyName" | "counterpartyIban" | "purpose", AnyColumn>;
+
 /**
  * Suche in Bankumsätzen (#617): Gegenseite, Verwendungszweck, IBAN (ab vier Ziffern nur das Ende), Betrag mit beiden
  * Vorzeichen und Datum. Schnellsuche und Umsatzliste nutzen dieselbe Bedingung, damit „Alle anzeigen“ dieselben Treffer zeigt.
  * Gegenseite und Verwendungszweck vergleichen in der Vergleichsform ohne Punkt, Bindestrich und Leerzeichen (#3447),
  * IBAN-Ende, Betrag und Datum bleiben wörtlich.
  */
-export function bankTransactionMatch(query: string) {
-  const bt = schema.bankTransactions;
+export function bankTransactionMatch(query: string, bt: UmsatzSpalten = schema.bankTransactions) {
   const pattern = likePattern(query);
   const muster = suchformMuster(query);
   const range = parseEuroSearchRange(query);
@@ -134,11 +136,7 @@ function loansPart(query: string, limit: number) {
         .limit(limit + 1),
     async (rows): Promise<{ hits: LoanHit[]; more: boolean }> => {
       const { hits, more } = firstHits(rows, limit);
-      const bewegt = await bestaende(
-        hits.map((loan) => loan.id),
-        db,
-      );
-      return { hits: hits.map((loan) => ({ ...loan, balance: loan.openingBalance + (bewegt.get(loan.id) ?? 0) })), more };
+      return { hits: await mitBestand(hits, db), more };
     },
   );
 }

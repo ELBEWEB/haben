@@ -19,6 +19,7 @@ import {
   providerAccountSchema,
   listAccounts,
   hebePrivatAuf,
+  kontoDesUmsatzes,
   markierePrivat,
   excludeBlocker,
   listExcludedAccounts,
@@ -27,9 +28,12 @@ import {
   SORTIERRICHTUNGEN,
   UMSATZ_SORTIERFELDER,
   umsatzauswahl,
+  listVormerkungen,
   listenGrenze,
+  postenJeAufruf,
   updateAccount,
   reverseAllocation,
+  reverseAllocationSchema,
   splitSchema,
   transactionDetail,
   transferSchema,
@@ -51,6 +55,7 @@ import { noteSchema, resolveConflict, resolveConflictSchema, saveAllocationNote 
 import { vonHandKonten, vonHandVorlage } from "../modules/bank/index.ts";
 import { abrufUndKarten, kontenAngaben } from "./bank-karten.ts";
 import { kontowahl } from "../../lib/bank-kontowahl.ts";
+import { gepruefteMeldung } from "../meldung-siegel.ts";
 import { authMiddleware } from "../middleware.ts";
 import { today } from "../today.ts";
 import { zeitraumFelder } from "../../lib/listen-zeitraum.ts";
@@ -81,12 +86,22 @@ export const getBankOverview = createServerFn({ method: "GET" })
   .handler(async ({ data }) => {
     const suche = { text: data.suche, von: data.von, bis: data.bis, richtung: data.bewegung, dublette: data.dublette, ohneAuszug: data.ohneauszug };
     const [accounts, company] = await Promise.all([listAccounts(), loadCompany()]);
-    const gewaehlt = data.umsatz ? await transactionDetail(data.umsatz) : null;
-    const { shown, allAccounts, adresseAlle } = kontowahl(accounts, data.konto, gewaehlt?.transaction.bankAccountId);
-    const transactions = shown.length > 0 ? await umsatzauswahl(shown, data.filter, suche, { feld: data.sort, richtung: data.dir }) : [];
+    const { shown, allAccounts, adresseAlle } = kontowahl(accounts, data.konto, data.umsatz && (await kontoDesUmsatzes(data.umsatz)));
+    // Liste und Details teilen sich die offenen Posten, die Liste zuerst (#4129)
+    const jeAufruf = postenJeAufruf();
+    const transactions = shown.length > 0 ? await umsatzauswahl(shown, data.filter, suche, { feld: data.sort, richtung: data.dir }, jeAufruf) : [];
     const dienstleister = new Set(accounts.filter((a) => a.purpose === "zahlungsdienstleister").map((a) => a.id));
     const vorauswahlId = vorauswahlUmsatz(transactions, dienstleister)?.id;
-    const found = gewaehlt ?? (!data.umsatz && vorauswahlId ? await transactionDetail(vorauswahlId) : null);
+    const umsatzId = data.umsatz ?? vorauswahlId;
+    const [found, grenze] = await Promise.all([
+      umsatzId ? transactionDetail(umsatzId, jeAufruf) : null,
+      listenGrenze(
+        shown.map((a) => a.id),
+        data.filter,
+        suche,
+        transactions.length,
+      ),
+    ]);
     const detail = found && shown.some((a) => a.id === found.transaction.bankAccountId) ? found : null;
     // Das gewählte Konto; in „Alle Konten“ das des gewählten Umsatzes, nach dessen Zweck sich die Buchungsarten richten
     const account = allAccounts ? (accounts.find((a) => a.id === detail?.transaction.bankAccountId) ?? null) : (shown[0] ?? null);
@@ -112,21 +127,27 @@ export const getBankOverview = createServerFn({ method: "GET" })
           : null,
       excludedAccounts: (await listExcludedAccounts()).map((a) => ({ ...a, excludedAt: a.excludedAt?.toISOString() ?? null })),
       transactions,
-      vorauswahlId,
-      /** Steht die Liste an ihrer Grenze von 500, die Zahl aller Treffer (#1974) */
-      grenze: await listenGrenze(
+      /** Von der Bank angekündigt, noch nicht gebucht (#1394) */
+      vormerkungen: await listVormerkungen(
         shown.map((a) => a.id),
         data.filter,
         suche,
-        transactions.length,
       ),
-      ...(await umsatzZuordnung(detail, account?.purpose ?? "geschaeft", company.rechtsform)),
+      vorauswahlId,
+      /** Steht die Liste an ihrer Grenze von 500, die Zahl aller Treffer (#1974) */
+      grenze,
+      ...(await umsatzZuordnung(detail, account ?? { purpose: "geschaeft" }, company.rechtsform)),
       /** Steuerzahlung: Steuerarten der Rechtsform und Teile (Steuer, Zinsen, Zuschläge) */
       steuerarten: steuerartenFor(company.rechtsform).map((value) => ({ value, label: STEUERARTEN[value] })),
       steuerPosten: STEUER_POSTEN_KEYS.map((value) => ({ value, label: STEUER_POSTEN[value] })),
       ...(({ kleinunternehmer, kontenrahmen }) => ({ kleinunternehmer, kontenrahmen }))(company),
       /** Darlehen mit Bestand und die Teile einer Rate */
-      loans: (await listLoans()).map((l) => ({ value: l.id, label: `${l.name} · Bestand ${formatEuro(l.balance)}` })),
+      loans: (await listLoans()).map((l) => ({
+        value: l.id,
+        label: `${l.name} · Bestand ${formatEuro(l.balance)}`,
+        defaultKost1Id: l.defaultKost1Id,
+        defaultKost2Id: l.defaultKost2Id,
+      })),
       loanParts: DARLEHEN_TEIL_KEYS.map((value) => ({ value, label: DARLEHEN_TEILE[value] })),
       /** Überzahlungen von Kunden mit offenem Rest, für die Rückzahlung (#2333) */
       ueberzahlungen: await offeneUeberzahlungen(),
@@ -146,7 +167,7 @@ export const getBankTransaction = createServerFn({ method: "GET" })
     const { shown, allAccounts } = kontowahl(accounts, data.konto, found?.transaction.bankAccountId);
     const detail = found && shown.some((a) => a.id === found.transaction.bankAccountId) ? found : null;
     const account = allAccounts ? accounts.find((a) => a.id === detail?.transaction.bankAccountId) : shown[0];
-    return umsatzZuordnung(detail, account?.purpose ?? "geschaeft", company.rechtsform);
+    return umsatzZuordnung(detail, account ?? { purpose: "geschaeft" }, company.rechtsform);
   });
 
 export const addBankAccount = createServerFn({ method: "POST" })
@@ -251,13 +272,6 @@ export const reverseWriteOffFn = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
-/** Aufhebung einer Zuordnung: Pflicht ist der Tag, an dem sie erklärt wird (#782); er ist nicht rückdatiert */
-export const reverseAllocationSchema = z.object({
-  id: z.uuid(),
-  // In der Zukunft aufheben kann niemand; den Rückfall auf das Buchungsdatum verhindert der Tag selbst
-  date: z.iso.date().refine((d) => d <= today(), "Das Datum der Aufhebung liegt in der Zukunft."),
-});
-
 export const reverseTransactionAllocation = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(reverseAllocationSchema)
@@ -293,11 +307,19 @@ export const connectBank = createServerFn({ method: "POST" })
     z.object({
       aspspName: z.string().min(1).max(200),
       psuType: z.enum(["personal", "business"]),
-      /** Erster Abruf neuer Konten ab diesem Tag; fehlt = ab Jahresbeginn */
+      /** Erster Abruf neuer Konten ab diesem Tag; fehlt = Tag der erneuerten Verbindung, sonst ab Jahresbeginn */
       fetchFrom: z.iso.date().nullish(),
+      /** „Neu anmelden“: die Verbindung, die erneuert wird */
+      renewedConnectionId: z.uuid().optional(),
     }),
   )
   .handler(async ({ data, context }) => startConnection(context.user.id, { ...data, country: "DE" }));
+
+/** Text der Rückleitung einer Bank aus der Adresse; null, wenn ihn nicht Haben geschrieben hat */
+export const getRueckleitungMeldung = createServerFn({ method: "GET" })
+  .middleware([authMiddleware])
+  .validator(z.object({ meldung: z.string().max(500), siegel: z.string().max(100) }))
+  .handler(async ({ data, context }) => gepruefteMeldung(context.user.id, data.meldung, data.siegel));
 
 /** Freigegebene Konten einer Zustimmung mit Vorwahl, für „Konten wählen“ (#2168) */
 export const getBankKontenwahl = createServerFn({ method: "GET" })

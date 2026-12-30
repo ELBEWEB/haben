@@ -1,27 +1,31 @@
-import { formatCurrency, type PriceMode } from "@haben/core";
+import { type Belegart, belegartWorte, formatCurrency, type PriceMode } from "@haben/core";
 import { useState } from "react";
 import type { CorrectionSelection } from "../server/modules/rechnungen/index.ts";
 import { KorrekturAuswahl, type KorrekturPosition } from "./KorrekturAuswahl.tsx";
 import { MoreActionsMenu, type ActionMenuItem } from "./MoreActionsMenu.tsx";
 
 type Props = {
+  /** Belegart, die Storno oder Korrektur ändert */
+  art?: Belegart;
   busy: boolean;
   positionen: KorrekturPosition[];
   waehrung: string;
   preise: PriceMode;
   rest: { gross: number; problem: string | null } | null;
+  /** Warum sich die Rechnung nicht korrigieren lässt; null = frei */
+  gesperrt?: string | null;
   onCancel: () => void;
   onCorrect: (selection?: CorrectionSelection) => void;
 };
 
-function KorrekturKnopf({ busy, positionen, waehrung, preise, rest, onCorrect }: Props) {
+function KorrekturKnopf({ busy, positionen, waehrung, preise, rest, gesperrt, onCorrect }: Props) {
   const [auswahl, setAuswahl] = useState(false);
   const anlegen = (
-    <button type="button" className="btn" onClick={() => onCorrect()} disabled={busy} aria-describedby="amend-correct-hint">
+    <button type="button" className="btn" onClick={() => onCorrect()} disabled={busy || !!gesperrt} aria-describedby="amend-correct-hint">
       Rechnungskorrektur anlegen
     </button>
   );
-  if (!rest && positionen.length < 2) return anlegen;
+  if (gesperrt || (!rest && positionen.length < 2)) return anlegen;
   const items: ActionMenuItem[] = [{ key: "positionen", label: "Positionen auswählen", disabled: busy, onSelect: () => setAuswahl(true) }];
   if (rest)
     items.push({
@@ -54,11 +58,12 @@ function KorrekturKnopf({ busy, positionen, waehrung, preise, rest, onCorrect }:
   );
 }
 
-function korrekturHinweis({ rest, positionen }: Props) {
+function korrekturHinweis({ art, rest, gesperrt, positionen }: Props) {
+  if (gesperrt) return gesperrt;
   if (rest?.problem) return `Über den Pfeil wählst du einzelne Positionen. Die Abschläge bleiben abgezogen. ${rest.problem}`;
   if (rest) return "Über den Pfeil wählst du einzelne Positionen oder den gesamten Restbetrag. Die Abschläge bleiben abgezogen.";
   const auswahl = positionen.length > 1 ? "Über den Pfeil wählst du einzelne Positionen." : "Passe den Entwurf an.";
-  return `Mindert den Betrag. ${auswahl} Um eine unbezahlte Rechnung ganz aufzuheben, nimm das Storno.`;
+  return `Mindert den Betrag. ${auswahl} Um eine unbezahlte ${belegartWorte(art).wort} ganz aufzuheben, nimm das Storno.`;
 }
 
 /**
@@ -74,7 +79,8 @@ export function KorrekturAktionen(props: Props) {
           Stornieren
         </button>
         <p id="amend-cancel-hint" className="field-hint">
-          Hebt die Rechnung ganz auf: Es entsteht eine Stornorechnung mit neuer Nummer. Festgeschriebene Korrekturen werden mit storniert.
+          Hebt die {belegartWorte(props.art).wort} ganz auf: Es entsteht eine Stornorechnung mit neuer Nummer. Festgeschriebene Korrekturen werden mit
+          storniert.
         </p>
       </div>
       <div className="korrektur-aktion">

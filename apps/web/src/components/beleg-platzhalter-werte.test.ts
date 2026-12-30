@@ -78,6 +78,22 @@ describe("belegPlatzhalter", () => {
     expect(werte(editor("de", "angebot")).anrede).toBe("Sehr geehrte Frau Beispiel");
   });
 
+  it("setzt {anrede} ohne gewählte Person aus dem Kontakt, mit Person nur aus ihr (#3847)", () => {
+    const anrede = (contactPersonId: string, kind: "rechnung" | "angebot" = "rechnung") =>
+      werte({ ...editor("de", kind), contact: { name: "Musterhof Ltd", anrede: "Hallo Musterhof" }, contactPersonId } as InvoiceEditorModel).anrede;
+    expect(anrede("")).toBe("Hallo Musterhof");
+    expect(anrede("", "angebot")).toBe("Hallo Musterhof");
+    expect(anrede("p1")).toBe("Sehr geehrte Frau Beispiel");
+    expect(anrede("p2")).toBe("Guten Tag");
+  });
+
+  it("setzt {kundennummer} aus dem gewählten Kontakt oder leer ohne Angabe", () => {
+    expect(werte({ ...editor("de"), contact: { name: "Musterhof Ltd", kundennummer: "K-1001" } } as InvoiceEditorModel).kundennummer).toBe("K-1001");
+    expect(werte({ ...editor("de", "angebot"), contact: { name: "Musterhof Ltd", kundennummer: "K-1001" } } as InvoiceEditorModel).kundennummer).toBe("K-1001");
+    expect(werte({ ...editor("de"), contact: { name: "Musterhof Ltd", kundennummer: null } } as InvoiceEditorModel).kundennummer).toBe("");
+    expect(werte({ ...editor("de"), contact: null } as InvoiceEditorModel).kundennummer).toBe("");
+  });
+
   it("lässt die IBAN ohne gewähltes Zahlungskonto weg", () => {
     expect(werte(editor("de")).iban).toBeUndefined();
   });

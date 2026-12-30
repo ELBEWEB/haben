@@ -1,72 +1,44 @@
 ---
-title: "Exporte: DATEV-Buchungsstapel und Jahresarchiv"
+title: "Exporte: DATEV-Stapel und Jahresarchiv"
 description: >-
-  Buchungen als DATEV-Buchungsstapel für die Steuerberatung, mit Personenkonten, und das
-  Jahresarchiv als ZIP mit Prüfsummen und index.xml für die Aufbewahrung nach GoBD.
+  Buchungen für die Steuerberatung herunterladen und das Jahresarchiv als ZIP für die Aufbewahrung nach GoBD
+  sichern.
 ---
 
 # Exporte
 
-Unter **Einstellungen › Export** lädst du die Buchungen als DATEV-Buchungsstapel für die Steuerberatung und das Jahresarchiv als ZIP für die Aufbewahrung herunter. Die EÜR als CSV steht unter [Auswertungen](auswertungen.md#eür-als-csv).
+Unter **Einstellungen › Export** lädst du die Buchungen als DATEV-Buchungsstapel für die Steuerberatung und das Jahresarchiv als ZIP für die Aufbewahrung herunter.
 
-## DATEV-Export für die Steuerberatung
+Die EÜR als CSV steht unter [Auswertungen](auswertungen-euer.md#eür-als-csv), gefilterte [Rechnungen](rechnungen-liste.md#liste-als-zip) und [Belege](belege-liste.md) als ZIP lädst du über ihrer Liste herunter.
 
-Unter **Einstellungen › Export › DATEV-Export** lädst du die Buchungen eines Jahres, eines Quartals oder eines Monats als DATEV-Buchungsstapel herunter (Vorgabe: ganzes Jahr). Das ist die Datei, die Kanzleien in DATEV Unternehmen online oder Kanzlei-Rechnungswesen einlesen. Stimm die Übergabe einmal mit der Kanzlei ab: Manche buchen lieber brutto mit Steuerschlüssel.
+## So übergibst du an die Steuerberatung
 
-- **Format:** EXTF, Formatkategorie 21, Version 13, Windows-1252, Dateiname `EXTF_Buchungsstapel_<Jahr>.csv` (für ein Quartal `…-Q1.csv`, für einen Monat `…-03.csv`).
-- **Kopfdaten:** Berater- und Mandantennummer (von der Kanzlei), WJ-Beginn ist der erste Tag des Wirtschaftsjahres aus den Firmendaten, Sachkontenlänge 4, Kontenrahmen SKR03 bzw. SKR04 wie in Haben. Die Konten stehen wie im Journal, mit dem Konto ihres Buchungsjahres ([Neue Ausgabe des Kontenrahmens](buchhaltung.md#neue-ausgabe-des-kontenrahmens)).
-- **Buchungssätze:** Jede Buchung aus dem Journal wird in Buchungssätze „Konto an Gegenkonto“ zerlegt. Die Summe je Konto ist genau die aus der [Saldenliste](buchhaltung.md#die-seite-konten), außer bei der Bruttozeile unter „Umsatzsteuer“. Beim Verrechnungskonto einer [Umlage](#umlage-des-sammelpostens) und bei einer nach KOST1 geteilten Steuer mit gegenläufigen Teilen stimmt nur der Saldo überein.
-- **Umsatzsteuer:** Haben bucht die Steuer als eigene Zeile, bei Ist-Versteuerung zuerst auf „Umsatzsteuer nicht fällig“. Damit DATEV sie nicht ein zweites Mal aus den Erlösen herausrechnet, tragen Buchungen auf Automatikkonten den BU-Schlüssel 40 (Aufhebung der Automatik), siehe unten. Ausnahme: Direkt gebuchte [sonstige betriebliche Erträge](bank.md#auf-eine-kategorie-buchen) gehen als eine Bruttozeile mit Steuerschlüssel in den Stapel, und DATEV bucht daraus Ertrag und Steuer selbst. Errechnet DATEV daraus nicht centgenau die Steuer des Journals, bleiben es getrennte Zeilen.
-- **Belegfeld 1:** die Rechnungs- bzw. Belegnummer, bei Zahlungen die der bezahlten Rechnung bzw. des Belegs; darüber gleicht DATEV offene Posten aus. DATEV erlaubt dort nur Ziffern, Buchstaben und `$ & % * + - /`, höchstens 36 Zeichen ([ASCII-Import: Feldbeschreibungen](https://apps.datev.de/help-center/documents/1003221), Dok.-Nr. 1003221, Feld 11). Haben macht aus dem Punkt `-` (`RE.2026.001` wird `RE-2026-001`), lässt andere Zeichen weg und kürzt; ergeben zwei Nummern dasselbe Belegfeld, nennt die Seite beide.
-- **Buchungstext:** wie im Journal, auf 60 Zeichen gekürzt. Hat eine Direktbuchung eine [Notiz](bank.md#direkt-buchen), folgt sie nach „ · “; reicht der Platz nicht, weicht zuerst das Ende des Journaltexts, bis noch 30 Zeichen davon stehen, dann das Ende der Notiz. **Festschreibung:** gesetzt, wie in Haben.
-- **Kostenstellen:** `KOST1` und `KOST2` aus dem Journal ([Kostenstellen](buchhaltung.md#kostenstellen)), nicht an Zeilen auf Umsatz- und Vorsteuerkonten; eine nach KOST1 geteilte Steuer geht als eine Zeile hinaus. Eine [Umlage des Sammelpostens](#umlage-des-sammelpostens) läuft über das Verrechnungskonto.
-- **GbR:** Einlagen und Entnahmen stehen auf den Sammelkonten Privateinlagen und Privatentnahmen; die Beteiligtennummer steht nur im Journal des Jahresarchivs und in der [Feststellung](gbr-kapitalkonten.md#feststellung-für-die-gbr).
+1. Ordne alle Bankumsätze zu und buche alle Belege.
+2. Wähle unter **Einstellungen › Export › DATEV-Export** die **Umsatzsteuer im Buchungsstapel** und lade den [Buchungsstapel](exporte-datev.md). Bei **Mit Steuerschlüssel** gib die Liste der getrennten Buchungen mit.
+3. Nutzt du [Personenkonten](exporte-personenkonten.md), gib der Kanzlei `stammdaten/kontakte.csv` aus dem [Jahresarchiv](exporte-jahresarchiv.md) und die Nummer des Sammelkreditors.
+4. Sichere das [Jahresarchiv](exporte-jahresarchiv.md), wenn das Jahr abgeschlossen ist.
 
-Konten und BU-Schlüssel (DATEV-Kontenrahmen SKR03 und SKR04, gültig für 2026):
+## Wobei brauchst du Hilfe?
 
-| Buchung | SKR03 | SKR04 | BU-Schlüssel |
-| --- | --- | --- | --- |
-| Erlöse 19 % und 7 % | 8400, 8300 | 4400, 4300 | 40 |
-| [Sonstige betriebliche Erträge](bank.md#auf-eine-kategorie-buchen) 19 % / 7 %, direkt gebucht: eine Zeile mit dem Bruttobetrag | 8603 | 4830 | 3 / 2 ([Steuerschlüssel](https://apps.datev.de/help-center/documents/0907055)) |
-| Sachentnahme | 8910, 8915 | 4620, 4610 (früher auch 4630) | 40 |
-| Private Kfz-Nutzung mit Umsatzsteuer | 8921 | 4645 | 40 |
-| [Entnahme](anlagen.md#entnahme) und [Verkauf](anlagen.md#verkauf) einer Anlage mit 19 % | 8820, 8801 | 4845, 6885 | 40 |
-| Kfz-Nutzung ohne Umsatzsteuer | 8924 | 4639 | keiner |
-| Entnahme ohne Umsatzsteuer, Verkauf als Kleinunternehmer | 8829, 8800 | 4849, 6889 | keiner |
-| Steuerfreie Verkäufe nach § 4 Nr. 1a und 1b UStG | 8827, 8828 | 4844, 4848 | keiner (die Automatik ordnet nur die Kennzahl zu) |
-| Steuer- und Bestandskonten: Umsatzsteuer nicht fällig, Zwischenkonto Vorsteuer, Umsatzsteuer in Folgeperiode fällig | 1766, 1761, 1548, 1725 | 3816, 3811, 1434, 3865 | keiner (sie tragen die gebuchte Steuer selbst) |
+<div class="grid cards" markdown>
 
-Ein Verkauf zu 7 %, steuerfrei nach § 4 Nr. 2 bis 7 und Nr. 8 ff., nach § 13b, ins Drittland oder nicht steuerbar geht auf das normale Erlöskonto, damit DATEV die Kennzahl zuordnet.
+- :material-file-document-edit-outline: **[DATEV-Export](exporte-datev.md)**
 
-### Umlage des Sammelpostens
+    Stapel herunterladen, Nachträge sehen.
 
-Eine [Umlage](buchhaltung.md#kosten-des-sammelpostens-umlegen) bucht im Journal nur zwischen Kostenstellen um, das Aufwandskonto bleibt dasselbe. Ein DATEV-Buchungssatz hat aber nur ein Feld für KOST1 ([Buchungsstapel](https://developer.datev.de/de/file-formats/details/datev-format/format-description/booking-batch), Feld 37) und kann nicht zugleich den Sammelposten entlasten und eine Sphäre belasten. Im Stapel stehen deshalb je umgelegter Aufwandszeile mindestens zwei Sätze gegen das Verrechnungskonto (SKR03 1590, SKR04 1370): einer für den Sammelposten und einer je Zielkostenstelle.
+- :material-domain: **[Personenkonten](exporte-personenkonten.md)**
 
-Beispiel im SKR03: 200 € vom Sammelposten `9`, davon 70 % auf Kostenstelle `1` und 30 % auf `3`:
+    Debitoren und Kreditoren.
 
-| Soll | Haben | Betrag | KOST1 |
-| --- | --- | --- | --- |
-| 1590 | 4900 | 200 € | 9 |
-| 4900 | 1590 | 140 € | 1 |
-| 4900 | 1590 | 60 € | 3 |
+- :material-book-open-variant: **[Jahresarchiv](exporte-jahresarchiv.md)**
 
-Das Verrechnungskonto ist danach wieder ausgeglichen, und der Aufwand auf 4900 bleibt insgesamt gleich. Stimm diese Abbildung vor der ersten Übergabe mit deiner Steuerberatung ab.
+    Alles eines Jahres als ZIP.
 
-### Personenkonten
+- :material-shield-check-outline: **[Aufbewahrung](exporte-aufbewahrung.md)**
 
-Haben bucht offene Posten auf die Sammelkonten „Forderungen aus Lieferungen und Leistungen“ (SKR03 1400, SKR04 1200) und „Verbindlichkeiten aus Lieferungen und Leistungen“ (SKR03 1600, SKR04 3300). Viele Kanzleien führen dagegen je Kunde einen Debitor und je Lieferant einen Kreditor. Mit **DATEV-Personenkonten** unter **Einstellungen › Export › DATEV-Export** setzt der Export diese Nummern ein; Journal, Saldenliste und Auswertungen in Haben bleiben bei den Sammelkonten.
+    Fristen, Prüfen, Betriebsprüfung.
 
-- **Nummern:** am Kontakt unter **Weitere Angaben**, Felder **DATEV-Debitor** und **DATEV-Kreditor** ([Kontakte](kontakte.md)), oder aus dem [CSV-Import](csv-import.md#kontakte). Bereiche: Debitoren 10000 bis 69999, Kreditoren 70000 bis 99999 ([DATEV-Kontenrahmen SKR 03](https://www.datev.de/content/dam/markenassets/themen-und-produktgruppen/zielgruppen/mandant/unternehmer/branche/bau/11174%20SKR03%20BilrUg.pdf) bzw. [SKR 04](https://www.datev.de/content/dam/markenassets/themen-und-produktgruppen/zielgruppen/mandant/unternehmer/branche/bau/11175%20SKR04%20BilrUg.pdf) 2026, jeweils S. 36).
-- **Welches Konto:** Eine Rechnung und alles dazu (Zahlung, Skonto, Forderungsausfall, Storno, Korrektur, Bareinnahme) geht auf den Debitor des Kunden; ein Beleg und seine Zahlungen, Erstattungen und Skonti auf den Kreditor des Lieferanten aus den Kontakten. Die Summe der Debitoren ist der Saldo von 1400 bzw. 1200, die der Kreditoren der von 1600 bzw. 3300, jeweils zuzüglich der Personenkonten, auf die ein [Belegimport](belegimport.md#zahlungen-journal-und-eür) direkt bucht: Diese stehen schon im Journal und gehen auch ohne den Schalter mit ihrer Nummer in den Stapel.
-- **Ab einem Jahr:** Der Schalter gilt ab dem Beginn des gewählten Jahres. Hat ein betroffenes Jahr schon Buchungen, speichert Haben die Änderung nur mit einem Häkchen: Ein Stapel, den die Kanzlei schon hat, sähe danach anders aus.
-- **Fehlende Nummern vergibt Haben:** die nächste nach der höchsten bisher vergebenen oder gebuchten, eingetragen am Kontakt, mit Eintrag im Änderungsprotokoll. Eine Nummer, die schon einmal an einem Kontakt stand, vergibt Haben nicht noch einmal, ebenso keine, auf die Buchungen aus dem [Belegimport](belegimport.md#zahlungen-journal-und-eür) gehen: Unter ihr führt die Kanzlei schon einen Partner. Eingetragen, am Kontakt oder per Import, nimmt Haben eine solche Nummer an, etwa für den Lieferanten dieser Buchungen; seine Belege gehen dann auf dasselbe Konto. Kontakte ohne offenen Posten im Jahr bekommen keine. Schon vor dem Export bekommt ein [Kontakt](kontakte.md#datev-nummer-vergeben) seine Nummer mit **Nummer vergeben**.
-- **Fest ab dem ersten Export:** Danach lässt sich die Nummer am Kontakt nicht mehr ändern oder entfernen, damit spätere Stapel dasselbe Konto tragen.
-- **Sammelkreditor für Belege ohne Lieferant:** Ein Beleg ohne Lieferanten aus den Kontakten, etwa ein Parkschein, hat keinen Kreditor. Das Feld steht unter **DATEV-Personenkonten**, sobald du sie wählst.
-    - Leer lehnt der Export solche Belege ab. Mit einer Nummer von 70000 bis 99999 bucht er sie mit Zahlungen und Storno auf diesen Kreditor, wie beim Kreditor eines Lieferanten. Der Storno gleicht die Buchung dort aus, auch in einem späteren Stapel, solange der Beleg in einem Jahr mit Personenkonten liegt.
-    - Haben nimmt eine Nummer nur, wenn sie nie an einem Kontakt stand, nicht für einen gelöschten Kontakt freigehalten ist und keine Buchung auf sie geht; eine frühere Nummer des Sammelkreditors geht wieder. Danach bekommt sie kein Kontakt, auch nicht nach einer Änderung.
-    - Ändern und Leeren gehen für Jahre mit Buchungen, in denen Personenkonten gelten, nur mit Häkchen. Das erste Eintragen fragt nur, wenn ein solches Jahr schon einen stornierten Beleg ohne Lieferanten hat: Buchung und Storno standen bis dahin auf dem Sammelkonto.
-- **Eröffnung:** Eröffnungsbuchungen mit Restsalden aus der Vorgänger-Buchhaltung, etwa die [Eröffnung aus einem DATEV-Stapel](umzug.md#eröffnung-aus-dem-datev-stapel-gmbh-und-ug), und [übernommene offene Posten](umzug.md#schritt-3-offene-posten-übernehmen) ohne eigene Buchung bleiben mit ihren Zahlungen auf den Sammelkonten.
-- **Steuerberatung:** Der [Zugang der Steuerberatung](steuerberatung.md) lädt den Stapel, solange alle Nummern darin schon festgeschrieben sind. Braucht er eine neue, lehnt der Export ab und nennt die Kontakte; lade ihn dann einmal selbst herunter.
+</div>
 
 Namen und Anschriften der Debitoren und Kreditoren schreibt der Buchungsstapel nicht; gib der Kanzlei dafür `stammdaten/kontakte.csv` aus dem [Jahresarchiv](#jahresexport). Den Sammelkreditor führt diese Datei nicht, ihn nennst du der Kanzlei selbst.
 

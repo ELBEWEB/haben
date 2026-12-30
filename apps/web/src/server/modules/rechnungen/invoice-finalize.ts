@@ -1,4 +1,4 @@
-import { formatRateMonth, outgoingTaxIssues, rateMonth, TAX_TREATMENTS } from "@haben/core";
+import { formatRateMonth, KAUTION_IN_KORREKTUR, kautionProblem, outgoingTaxIssues, rateMonth, TAX_TREATMENTS, type InvoiceTotals } from "@haben/core";
 import { land } from "../../../lib/land.ts";
 import { validateForFormat, type Buyer } from "@haben/dokumente";
 import { and, asc, eq, inArray } from "drizzle-orm";
@@ -9,23 +9,28 @@ import { db, schema, type Db, type Tx } from "../../db/index.ts";
 import { melden } from "../webhooks/index.ts";
 import { today } from "../../today.ts";
 import { openBooks } from "../buchhaltung/index.ts";
-import { ansprechpartnerSnapshot, type Company, type Contact, loadCompany, loadUnitCodes, sellerIssues } from "../stammdaten/index.ts";
+import { type Company, type Contact, loadCompany, loadUnitCodes, sellerIssues } from "../stammdaten/index.ts";
 import { advanceCurrencyIssue } from "./advance-currency.ts";
-import { deductedRefs, deductionIds, deductionProblems } from "./advance-deductions.ts";
+import { deductedRefs, deductionExcess, deductionIds, storedDeductionProblems } from "./advance-deductions.ts";
 import { advanceProcedure } from "./advance-procedure.ts";
 import { withAdvanceVatChange } from "./advance-vat.ts";
 import { originalProblem, reductionProblem } from "./correction-checks.ts";
+import { pruefeEuSchwelle } from "./eu-schwelle.ts";
 import { pruefeNullsatz } from "./nullsatz.ts";
 import { applyRateToDraft, serviceDate } from "./draft-rate.ts";
-import { buyerFrom, buyerIssues, documentFor, draftSeller, invoiceTitle, numberedBuyer } from "./invoice-document.ts";
-import { lockDraft } from "./invoice-drafts.ts";
+import { belegKaeufer } from "./beleg-kaeufer.ts";
+import { buyerIssues, documentFor, draftSeller, invoiceTitle } from "./invoice-document.ts";
+import { lineInputOf, lockDraft } from "./invoice-drafts.ts";
 import { correctionRecalculation, storeCorrectionRecalculation } from "./korrektur-neuberechnung.ts";
+import { deliveryNoteProblems, lockForNotes } from "./delivery-note-check.ts";
+import { withDeliveryNoteText } from "./delivery-note-text.ts";
 import { InvoiceError } from "./invoice-error.ts";
 import { assertDraftVersion } from "./draft-version.ts";
 import { kleinunternehmerAmLeistungstag } from "./kleinunternehmer-leistung.ts";
 import { loadReplacement, normalReplacementId, replacementPerformanceDate, replacementProblem } from "./invoice-replacement.ts";
 import { kostenstellenFuerBuchung } from "./rechnungs-kostenstellen.ts";
 import { sphaerenIssues } from "./rechnung-sphaeren.ts";
+import { pflichtfeldIssues } from "./pflichtfeld-pruefung.ts";
 import { erloeseJeKost1 } from "./rechnung-kost1.ts";
 import { postInvoice } from "./invoice-replacement-posting.ts";
 import { igAdvanceOnDelivery, igDeliveryReportDate, invoiceVatDate } from "./invoice-tax.ts";
@@ -33,13 +38,14 @@ import { documentReference, procedureColumns } from "./invoice-finalize-columns.
 import { invoiceDocumentTotals, invoiceTotalsById } from "./invoice-taxes.ts";
 import { getInvoice, type Invoice, type InvoiceLine } from "./invoices.ts";
 import { directDebitFor, directDebitIssues } from "./lastschrift.ts";
-import { serviceEntryCustomerIssues } from "./leistungen-kunde.ts";
+import { linkedCustomerIssues } from "./leistungen-kunde.ts";
 import { attachTimesheet, timesheetIssues } from "./stundennachweis.ts";
 import { renderFinal } from "./invoice-finalize-render.ts";
 import { assertNumberingCurrent, circleContact, circleFor, customerNumberConflict, documentNumber, peekNumber, takeInvoiceNumber } from "./number-counter.ts";
 import { assertQuotesLocked, lockQuotes, otherBillingPathIssues, quotesTouching, syncQuoteBilling } from "./quote-billing.ts";
 import { pruefeUmsatzgrenze, type UmsatzStand } from "./umsatzgrenze.ts";
 import { versteuerungIssues } from "./versteuerung-pruefung.ts";
+import { belegSaetze } from "./beleg-markenprofil.ts";
 import { rechnungMitPlatzhaltern, textMitVorlage } from "./beleg-platzhalter.ts";
 import { storeGeneratedPdf } from "../../erzeugtes-pdf.ts";
 import { quoteIssues } from "./invoice-quote-issues.ts";
@@ -61,7 +67,9 @@ export async function finalizeIssues(id: string, q: Db | Tx = db): Promise<strin
     const leistungstag = replacementPerformanceDate(invoice, await loadReplacement(invoice, q));
     const amLeistungstag = await kleinunternehmerAmLeistungstag(company, invoice.taxTreatment, leistungstag, q);
     issues.push(...outgoingTaxIssues(invoice.taxTreatment, invoice.taxDetails, company.kleinunternehmer, land.inland, amLeistungstag));
+    issues.push(...(await pflichtfeldIssues(q, lines, invoice.groupedNumbering)));
   }
+  issues.push(...kautionIssues(invoice, lines));
   issues.push(...(await versteuerungIssues(company, invoice.issueDate, q)));
   issues.push(...buyerIssues(company.invoiceNumberFormat, contact, data.corrects, company.invoiceCounterPerCustomer));
   // § 13b Abs. 4 Satz 2 UStG: Bei Anzahlungen auf eine Bauleistung entsteht die Steuer des Kunden mit der Zahlung, Kz 60
@@ -75,7 +83,7 @@ export async function finalizeIssues(id: string, q: Db | Tx = db): Promise<strin
     if (!invoice.serviceFrom) issues.push("Leistungsdatum der erbrachten Teilleistung fehlt");
     if ((invoice.serviceTo ?? invoice.serviceFrom ?? "") > invoice.issueDate) issues.push("Die Teilleistung ist am Rechnungsdatum noch nicht erbracht");
   }
-  if (invoice.variant === "schluss" && (await invoiceVatDate(invoice, q)) > invoice.issueDate) {
+  if (invoice.kind === "rechnung" && invoice.variant === "schluss" && (await invoiceVatDate(invoice, q)) > invoice.issueDate) {
     issues.push("Die Schlussleistung ist am Rechnungsdatum noch nicht erbracht");
   }
   issues.push(...(lines.length === 0 ? ["Keine Positionen"] : await sphaerenIssues(q, company, invoice, lines)));
@@ -92,45 +100,48 @@ export async function finalizeIssues(id: string, q: Db | Tx = db): Promise<strin
     if (problem) issues.push(problem);
   }
   if (invoice.variant === "schluss") {
-    const deducts = deductionIds(lines);
-    if (deducts.length === 0) issues.push("Keine Abschlagsrechnung abgezogen");
-    issues.push(
-      ...(
-        await deductionProblems(
-          id,
-          { contactId: invoice.contactId, deducts, taxTreatment: invoice.taxTreatment, taxDetails: invoice.taxDetails, currency: invoice.currency },
-          q,
-        )
-      ).problems,
-    );
-    if (invoice.gross < 0) issues.push("Die Abschläge übersteigen die Gesamtleistung");
-  } else if (invoice.kind === "rechnung" && invoice.gross <= 0) issues.push("Gesamtbetrag muss positiv sein");
+    if (deductionIds(lines).length === 0) issues.push("Keine Abschlagsrechnung abgezogen");
+    issues.push(...(await storedDeductionProblems(invoice, lines, q)));
+    const excess = deductionExcess(invoice);
+    if (excess) issues.push(excess);
+  } else if (invoice.kind === "rechnung" && invoice.net + invoice.tax <= 0) {
+    // Ohne die Kaution: Sie darf eine Rechnung ohne Leistung oder mit negativem Entgelt nicht über 0 heben (#1664)
+    issues.push(invoice.gross > 0 ? "Eine Rechnung braucht neben der Kaution eine Leistung mit positivem Betrag" : "Gesamtbetrag muss positiv sein");
+  }
   if (invoice.kind === "korrektur" && invoice.gross >= 0) issues.push("Eine Rechnungskorrektur muss den Betrag mindern");
   if (invoice.quoteId) issues.push(...(await quoteIssues(invoice, invoice.quoteId, lines, q)));
-  issues.push(...(await otherBillingPathIssues(invoice, q)));
+  issues.push(...(await otherBillingPathIssues(invoice, q)), ...(await deliveryNoteProblems(q, invoice, lines)));
   if (invoice.currency !== "EUR") issues.push(...currencyIssues(invoice, lines, company));
-  issues.push(...(await directDebitIssues(invoice, company, q)), ...(await serviceEntryCustomerIssues(q, id, invoice.contactId)));
+  issues.push(...(await directDebitIssues(invoice, company, q)), ...(await linkedCustomerIssues(q, id, invoice.contactId)));
   issues.push(...(await timesheetIssues(q, id, lines)));
   if (contact && issues.length === 0) {
     const preview = rechnungMitPlatzhaltern(
       documentFor(
         invoice,
-        lines,
+        await withDeliveryNoteText(q, lines, invoice.language),
         await invoiceDocumentTotals(id, q),
         (await invoiceTotalsById([id], q)).get(id)!,
         await draftSeller(q, company, invoice),
-        buyerFrom(contact, await ansprechpartnerSnapshot(q, invoice.contactPersonId)),
+        await belegKaeufer(q, company, { original: data.corrects, contact, contactPersonId: invoice.contactPersonId }),
         "VORSCHAU",
         documentReference(data.corrects ?? replacement),
         await deductedRefs(lines, q),
         await directDebitFor(invoice, company, q),
         await loadUnitCodes(q),
       ),
-      company,
+      await belegSaetze(q, company, invoice),
     );
     issues.push(...validateForFormat(preview));
   }
   return issues;
+}
+
+/** Was an einer Rechnung mit Kaution nicht passt. Das Storno übernimmt sie, eine Korrektur könnte mit ihr Entgelt der Umsatzsteuer entziehen. */
+function kautionIssues(invoice: Invoice, lines: InvoiceLine[]): string[] {
+  if (invoice.kind === "storno") return [];
+  if (invoice.kind === "korrektur") return lines.some((line) => line.kaution) ? [KAUTION_IN_KORREKTUR] : [];
+  const problem = kautionProblem({ ...invoice, lines: lines.map((line) => lineInputOf(line)) });
+  return problem ? [problem] : [];
 }
 
 /** Was gegen eine Rechnung in Fremdwährung spricht */
@@ -177,11 +188,17 @@ export async function finalizeInvoice(
   return withActor(actor, (tx) => finalizeDraft(tx, id, umsatzStand, bestaetigt, version));
 }
 
+/** Lieferscheine der Positionen (#3546), dann Angebote: Die Prüfungen gegen andere Rechnungen laufen erst unter der Sperre */
+async function lockNotesAndQuotes(tx: Tx, id: string) {
+  const { invoices } = schema;
+  const [peek] = await tx.select({ correctsId: invoices.correctsId, kind: invoices.kind }).from(invoices).where(eq(invoices.id, id));
+  if (peek?.kind === "rechnung") await lockForNotes(tx, id, []);
+  return lockQuotes(tx, await quotesTouching(tx, [id, peek?.correctsId]));
+}
+
 /** Festschreiben in einer laufenden Transaktion; prüft dort, was finalizeIssues meldet */
 export async function finalizeDraft(tx: Tx, id: string, umsatzStand: UmsatzStand, bestaetigt?: FestschreibBestaetigung, version?: string): Promise<Invoice> {
-  // Angebote zuerst (lockQuotes): Die Prüfungen gegen andere Rechnungen desselben Angebots laufen erst unter der Sperre
-  const [peek] = await tx.select({ correctsId: schema.invoices.correctsId }).from(schema.invoices).where(eq(schema.invoices.id, id));
-  const quoteIds = await lockQuotes(tx, await quotesTouching(tx, [id, peek?.correctsId]));
+  const quoteIds = await lockNotesAndQuotes(tx, id);
   let invoice = await lockDraft(tx, id);
   // Vor dem Kurs unten: Der schreibt selbst in den Entwurf
   await assertDraftVersion(tx, "rechnung", id, version, (message) => new InvoiceError(message));
@@ -212,16 +229,13 @@ export async function finalizeDraft(tx: Tx, id: string, umsatzStand: UmsatzStand
   // Rechnung im Kreis, den die Einstellung beim Festschreiben ergibt — nicht im Kreis des Originals (#1426).
   const circle = await circleFor(tx, "rechnung", invoice.issueDate);
   const numberContactId = circleContact(company.invoiceCounterPerCustomer, invoice.contactId!);
-  // Storno/Korrektur: Anschrift des Originals. {KUNDENNR} ist im gemeinsamen Kreis die Nummer des Originals, solange
-  // sie taugt, sonst die heutige; im Kundenkreis muss sie zum Kreis gehören und ist die des Kontakts (#1426).
   const seller = await draftSeller(tx, company, invoice);
   const buyer = await buyerForFinalization(tx, company, invoice, corrects, contact!, numberContactId);
   const counter = await peekNumber(tx, "rechnung", circle, numberContactId);
   const number = await documentNumber(tx, "rechnung", company.invoiceNumberFormat, invoice.issueDate, counter, buyer.kundennummer);
   const totals = recalculated?.totals ?? (await invoiceTotalsById([id], tx)).get(id)!;
   const { positionen, waehrung } = await kostenstellenFuerBuchung(tx, invoice, lines, totals, replacement, corrects, recalculated);
-  await pruefeNullsatz(tx, invoice, totals.taxes, corrects, bestaetigt?.nullsatz);
-  await pruefeUmsatzgrenze(tx, invoice, totals.net, company, umsatzStand, bestaetigt?.umsatzgrenze);
+  await pruefeRueckfragen(tx, { invoice, buyer, corrects, company, totals, umsatzStand }, bestaetigt);
   const { doc, rendered, nachweis } = await renderFinal(tx, invoice, lines, recalculated, totals, {
     seller,
     buyer,
@@ -237,6 +251,8 @@ export async function finalizeDraft(tx: Tx, id: string, umsatzStand: UmsatzStand
   await takeInvoiceNumber(tx, circle, counter, number, numberContactId);
   const used = { format: company.invoiceNumberFormat, date: invoice.issueDate, year: circle, contactId: numberContactId };
   await assertNumberingCurrent(tx, "rechnung", used, invoice.contactId!);
+  // Noch einmal unter der Sperre der Hash-Kette: Zähler je Kunde und je Monat lassen zwei Rechnungen zugleich bis hierher (#3656)
+  await pruefeEuSchwelle(tx, invoice, buyer, totals.net, company, bestaetigt?.euSchwelle);
   // Vor dem Statuswechsel: danach sperrt die Datenbank die Anhänge (invoice_attachments_locked)
   await attachTimesheet(tx, id, nachweis);
   const [finalized] = await withAdvanceVatChange(
@@ -275,7 +291,7 @@ export async function finalizeDraft(tx: Tx, id: string, umsatzStand: UmsatzStand
         })
         .where(eq(schema.invoices.id, id))
         .returning(),
-    erloeseJeKost1(positionen, totals.taxes, waehrung),
+    { erloese: erloeseJeKost1(positionen, totals.taxes, waehrung) },
   );
 
   await postInvoice(tx, invoice, totals, company, corrects, `${invoiceTitle(invoice)} ${number} · ${buyer.name}`, positionen, waehrung);
@@ -284,6 +300,18 @@ export async function finalizeDraft(tx: Tx, id: string, umsatzStand: UmsatzStand
   await melden(tx, "rechnung.festgeschrieben", id);
 
   return finalized!;
+}
+
+/** Rückfragen vor dem Festschreiben; bestätigt gilt jede nur für die Beträge, die die Person gesehen hat */
+async function pruefeRueckfragen(
+  tx: Tx,
+  beleg: { invoice: Invoice; buyer: Buyer; corrects: Invoice | undefined; company: Company; totals: InvoiceTotals; umsatzStand: UmsatzStand },
+  bestaetigt: FestschreibBestaetigung | undefined,
+): Promise<void> {
+  const { invoice, buyer, corrects, company, totals, umsatzStand } = beleg;
+  await pruefeNullsatz(tx, invoice, totals.taxes, corrects, bestaetigt?.nullsatz);
+  await pruefeUmsatzgrenze(tx, invoice, totals.net, company, umsatzStand, bestaetigt?.umsatzgrenze);
+  await pruefeEuSchwelle(tx, invoice, buyer, totals.net, company, bestaetigt?.euSchwelle);
 }
 
 /** Käufer für Nummer und Beleg plus die Eindeutigkeit der Kundennummer für neue Belege im Kundenkreis (#1426) */
@@ -295,13 +323,7 @@ async function buyerForFinalization(
   contact: Contact,
   numberContactId: string | null,
 ): Promise<Buyer> {
-  const buyer = numberedBuyer(
-    corrects?.buyer ?? null,
-    contact,
-    await ansprechpartnerSnapshot(tx, invoice.contactPersonId),
-    company.invoiceNumberFormat,
-    numberContactId !== null,
-  );
+  const buyer = await belegKaeufer(tx, company, { original: corrects, contact, contactPersonId: invoice.contactPersonId });
   // Storno und Korrektur bleiben immer möglich (GoBD), auch wenn die Kundennummer inzwischen zweimal vorkommt;
   // die Eindeutigkeit zählt nur für neue Belege im Kundenkreis
   if (!corrects && numberContactId !== null) {
@@ -336,11 +358,7 @@ async function prepareReferences(tx: Tx, invoice: Invoice, lines: InvoiceLine[],
     if (problem) throw new InvoiceError(`${problem}.`);
   }
   if (invoice.kind === "rechnung" && deducts.length > 0) {
-    const { problems } = await deductionProblems(
-      invoice.id,
-      { contactId: invoice.contactId, deducts, taxTreatment: invoice.taxTreatment, taxDetails: invoice.taxDetails, currency: invoice.currency },
-      tx,
-    );
+    const problems = await storedDeductionProblems(invoice, lines, tx);
     if (problems.length > 0) throw new InvoiceError(`${problems.join(", ")}.`);
   }
   const replacement = await loadReplacement(invoice, tx);

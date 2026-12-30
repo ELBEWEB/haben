@@ -2,8 +2,10 @@ import type { z } from "zod";
 import type { TokenScope } from "../mcp/index.ts";
 import { articleQuerySchema, createArticleHandler, getArticleHandler, listArticlesHandler, updateArticleHandler } from "./articles.ts";
 import { BANK_ROUTES } from "./bankimporte.ts";
+import { BANK_TRANSACTION_ROUTES } from "./bankumsaetze.ts";
 import { createContactHandler, getContactHandler, listContactsHandler, updateContactHandler } from "./contacts.ts";
 import { ASSET_ROUTES } from "./anlagen.ts";
+import { IST_KOSTEN_ROUTE } from "./ist-kosten.ts";
 import { DOCUMENT_EDIT_ROUTES } from "./belege-bearbeiten.ts";
 import { DOCUMENT_FILE_ROUTES } from "./belege-datei.ts";
 import { UPLOAD_LIMIT, type Handler } from "./http.ts";
@@ -11,6 +13,7 @@ import { createDocumentHandler, getDocumentHandler, listDocumentsHandler } from 
 import { createInvoiceHandler, deleteInvoiceHandler, getInvoiceHandler, listInvoicesHandler, updateInvoiceHandler } from "./invoices.ts";
 import { INVOICE_ATTACHMENT_ROUTES } from "./invoice-attachments.ts";
 import { INVOICE_FINALIZE_ROUTES } from "./invoice-finalize.ts";
+import { DELIVERY_NOTE_FINALIZE_ROUTES } from "./delivery-note-finalize.ts";
 import { INVOICE_DUNNING_ROUTES } from "./invoice-dunning.ts";
 import { MANDATE_ROUTES } from "./mandate.ts";
 import { NUMBERING_ROUTES } from "./nummernkreise.ts";
@@ -62,6 +65,7 @@ export interface ApiRoute {
     | "Lieferscheine"
     | "Belege"
     | "Anlagen"
+    | "Ist-Kosten"
     | "Artikel"
     | "Leistungen"
     | "Bank"
@@ -130,7 +134,7 @@ export const API_ROUTES: ApiRoute[] = [
       "externalSource und externalId setzen oder ersetzen die Referenz, beide null entfernen sie.",
     requestBody: "ContactPatch",
     responses: { 200: { schema: "Contact", description: "Der geänderte Kontakt" } },
-    errors: { 409: "Die Referenz trägt schon ein anderer Kontakt; existingId nennt ihn" },
+    errors: { 409: "Die Referenz trägt schon ein anderer Kontakt; existingId nennt ihn. Oder der Kontakt wurde während des Aufrufs mehrmals geändert" },
     handler: updateContactHandler,
   },
   ...TAG_ROUTES,
@@ -154,12 +158,15 @@ export const API_ROUTES: ApiRoute[] = [
     tag: "Rechnungen",
     summary: "Rechnungsentwurf anlegen",
     description:
-      "Legt einen Entwurf an; festgeschrieben wird in Haben. Nicht angegebene Felder nehmen die Vorgaben aus den Firmendaten, Format und Sprache die des Kontakts. " +
+      "Legt einen Entwurf an, mit variant auch als Abschlags- oder Schlussrechnung; festgeschrieben wird in Haben. Nicht angegebene Felder nehmen die Vorgaben aus den Firmendaten, Format und Sprache die des Kontakts. " +
       "Mit externalSource und externalId idempotent: Gibt es die Referenz schon, kommt die vorhandene Rechnung unverändert mit 200 zurück; ist sie storniert, entsteht eine neue mit derselben Referenz.",
     requestBody: "InvoiceDraftCreate",
     responses: {
       201: { schema: "Invoice", description: "Entwurf angelegt; Location zeigt auf ihn" },
       200: { schema: "Invoice", description: "Zu dieser externen Referenz gibt es schon eine nicht stornierte Rechnung, sie bleibt unverändert" },
+    },
+    errors: {
+      422: "Fachlich abgelehnt, z. B. unbekannter Kontakt, ein Gesamtrabatt über der Summe der Positionen (issues nennt discount) oder Abschläge, die sich nicht abziehen lassen oder bei schluss fehlen (deducts)",
     },
     handler: createInvoiceHandler,
   },
@@ -174,6 +181,7 @@ export const API_ROUTES: ApiRoute[] = [
   ...ORDER_CONFIRMATION_ROUTES,
   ...CONFIRMATION_INVOICE_ROUTES,
   ...DELIVERY_NOTE_ROUTES,
+  ...DELIVERY_NOTE_FINALIZE_ROUTES,
   {
     method: "GET",
     path: "/rechnungen/{id}",
@@ -191,12 +199,12 @@ export const API_ROUTES: ApiRoute[] = [
     tag: "Rechnungen",
     summary: "Rechnungsentwurf ändern",
     description:
-      "Nur solange Entwurf. Nur die genannten Felder ändern sich. lines ersetzt alle Positionen, sofern Rechnung und Positionen keine Kostenstellenzuordnung haben. Ohne lines bleiben die Zuordnungen erhalten. Die externe Referenz bleibt.",
+      "Nur solange Entwurf. Nur die genannten Felder ändern sich. lines ersetzt alle Positionen und gibt ihnen die Kostenstellen, die der Entwurf vorgibt; hat eine Position andere oder eine archivierte, geht das nur in Haben. Eine Ersatzrechnung (replacesInvoiceId) hat immer die der ersetzten. Ohne lines bleiben die Zuordnungen, außer das Markenprofil, variant oder replacesInvoiceId wechselt. Die externe Referenz bleibt.",
     requestBody: "InvoiceDraftPatch",
     responses: { 200: { schema: "Invoice", description: "Der geänderte Entwurf" } },
     errors: {
-      409: "Die Rechnung ist festgeschrieben oder die Belegart lässt sich nur in Haben ändern",
-      422: "Ungültige Eingabe (z. B. unbekannter Kontakt oder lines bei einem Entwurf mit Kostenstellen)",
+      409: "Die Rechnung ist festgeschrieben, ein Storno, eine Korrektur oder gehört zu einem Angebot oder einer Auftragsbestätigung, oder der Entwurf wurde während des Aufrufs mehrmals geändert",
+      422: "Fachlich abgelehnt, z. B. unbekannter Kontakt, lines bei Positionen mit eigenen oder archivierten Kostenstellen oder ein Gesamtrabatt über der Summe der Positionen, auch wenn nur lines kleiner wird (issues nennt discount); ebenso Abschläge, die sich nicht abziehen lassen oder bei schluss fehlen (deducts)",
     },
     handler: updateInvoiceHandler,
   },
@@ -258,12 +266,12 @@ export const API_ROUTES: ApiRoute[] = [
     tag: "Angebote",
     summary: "Angebotsentwurf ändern",
     description:
-      "Nur solange Entwurf. Nur die genannten Felder ändern sich; lines ersetzt alle Positionen samt ihren Rabatten. Gesamtrabatt und Zahlungsplan " +
+      "Nur solange Entwurf. Nur die genannten Felder ändern sich; lines ersetzt alle Positionen samt ihren Rabatten und Bildern. Gesamtrabatt und Zahlungsplan " +
       "aus Haben bleiben; wechselt der Kunde, entfällt der Ansprechpartner.",
     requestBody: "QuoteDraftPatch",
     responses: { 200: { schema: "Quote", description: "Der geänderte Entwurf" } },
     errors: {
-      409: "Das Angebot ist festgeschrieben, oder Gesamtrabatt bzw. Zahlungsplan aus Haben passen nicht zu den neuen Positionen",
+      409: "Das Angebot ist festgeschrieben, oder Gesamtrabatt bzw. Zahlungsplan aus Haben passen nicht zu den neuen Positionen, oder der Entwurf wurde während des Aufrufs mehrmals geändert",
       422: "Den Kontakt gibt es nicht, oder er ist kein Kunde",
     },
     handler: updateQuoteHandler,
@@ -327,6 +335,7 @@ export const API_ROUTES: ApiRoute[] = [
   ...DOCUMENT_FILE_ROUTES,
   ...DOCUMENT_EDIT_ROUTES,
   ...ASSET_ROUTES,
+  IST_KOSTEN_ROUTE,
   {
     method: "GET",
     path: "/artikel",
@@ -347,7 +356,7 @@ export const API_ROUTES: ApiRoute[] = [
     description: "Jeder erfolgreiche Aufruf legt einen Artikel an. Der Einzelpreis enthält bei priceIncludesTax = true die Umsatzsteuer.",
     requestBody: "ArticleCreate",
     responses: { 201: { schema: "Article", description: "Angelegt. Location zeigt auf den Artikel." } },
-    errors: { 422: "Die Einheit ist in Haben nicht bekannt" },
+    errors: { 422: "Die Einheit ist in Haben nicht bekannt, oder Pflichtfelder stehen ohne Artikelnummer da" },
     handler: createArticleHandler,
   },
   {
@@ -368,11 +377,14 @@ export const API_ROUTES: ApiRoute[] = [
     description: "Nur die genannten Felder ändern sich. Ein leeres Objekt gibt den Artikel zurück.",
     requestBody: "ArticlePatch",
     responses: { 200: { schema: "Article", description: "Der Artikel nach der Änderung" } },
-    errors: { 422: "Die Einheit ist in Haben nicht bekannt oder der neue Einzelpreis liegt unter einem festen Kundenrabatt" },
+    errors: {
+      422: "Die Einheit ist in Haben nicht bekannt, der neue Einzelpreis liegt unter einem festen Kundenrabatt, oder Pflichtfelder stehen ohne Artikelnummer da",
+    },
     handler: updateArticleHandler,
   },
   ...SERVICE_ENTRY_ROUTES,
   ...BANK_ROUTES,
+  ...BANK_TRANSACTION_ROUTES,
   ...OVERVIEW_ROUTES,
   ...WEBHOOK_ROUTES,
 ];

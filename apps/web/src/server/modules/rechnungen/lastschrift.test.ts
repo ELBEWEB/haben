@@ -76,6 +76,15 @@ describe.skipIf(!testDatabaseUrl)("Zahlungsart Lastschrift an Rechnung und Vorla
     );
   });
 
+  it("Entwurf für „vertrieb“ (#607): von der IBAN des Kunden nur die letzten vier Stellen", async () => {
+    const { directDebitFor } = await import("./lastschrift.ts");
+    const { db } = await import("../../db/index.ts");
+    const invoice = await draft();
+    const gekuerzt = await directDebitFor(invoice, { glaeubigerId: "DE98ZZZ09999999999" }, db, { ibanGekuerzt: true });
+    expect(gekuerzt?.debtorIban).toMatch(/^X+\d{4}$/);
+    expect((await directDebitFor(invoice, { glaeubigerId: "DE98ZZZ09999999999" }, db))?.debtorIban).not.toContain("X");
+  });
+
   it("schreibt die Vorabankündigung ins PDF und Zahlungsart 59 mit Mandat und Gläubiger-ID ins XML", async () => {
     const created = await draft();
     expect(created).toMatchObject({ paymentMethod: "lastschrift", sepaMandateId: mandateId });
@@ -234,7 +243,7 @@ describe.skipIf(!testDatabaseUrl)("Zahlungsart Lastschrift an Rechnung und Vorla
     });
     await recurring.runDueRecurring("2026-11-02", kleinunternehmerStand);
     // Der Kunde unterschreibt am 20.11. ein neues Mandat; „der nächste Lauf holt den Termin nach, sobald ein Mandat da ist“
-    // (docs/rechnungen-zahlung.md, Lastschrift)
+    // (docs/rechnungen-lastschrift.md, Lastschrift)
     const neu = await mandates.createMandate(
       actor,
       contactId,

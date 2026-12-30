@@ -10,9 +10,11 @@ import {
   type TaxCode,
   type Versteuerung,
 } from "@haben/core";
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { inBloecken } from "../../db/in-bloecken.ts";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
 import { versteuerungForYear } from "../stammdaten/index.ts";
+import { istAlttag, tagDerMinderung } from "./altbuchung.ts";
 
 type Invoice = typeof schema.invoices.$inferSelect;
 type TaxMetadata = Pick<
@@ -33,12 +35,13 @@ type TaxMetadata = Pick<
   | "number"
   | "exemptRule"
   | "externalSource"
+  | "igDeliveryReportDate"
 >;
 type Reference = Pick<TaxMetadata, "issueDate" | "correctsId"> & Partial<TaxMetadata>;
 
 /**
  * Leistungstag einer Rechnung, wie ihn die Voranmeldung für Umsätze nach Leistung nimmt (Kz 43 und 48, #1268, #1312):
- * beim Festschreiben eingefroren (#694), ohne ihn (vor Version 0.9) wie bei Soll das Rechnungsdatum (docs/umsatzsteuer.md,
+ * beim Festschreiben eingefroren (#694), ohne ihn (vor Version 0.9) wie bei Soll das Rechnungsdatum (docs/umsatzsteuer-kennzahlen.md,
  * Leistungstag bei Soll-Versteuerung). Storno und Korrektur: ihr Datum, auch ohne Original in Haben.
  */
 export const leistungstag = (r: Pick<Invoice, "issueDate"> & Partial<Pick<Invoice, "kind" | "serviceDate">>) =>
@@ -107,36 +110,43 @@ async function hasNewAdvance(id: string, q: Db | Tx): Promise<boolean> {
 }
 
 /** Nur Steuer- und Verfahrensfelder cachen; PDF/XML gehören nicht zu den Auswertungsreferenzen. */
+const TAX_METADATA = {
+  id: schema.invoices.id,
+  issueDate: schema.invoices.issueDate,
+  correctsId: schema.invoices.correctsId,
+  replacesInvoiceId: schema.invoices.replacesInvoiceId,
+  advanceAccounting: schema.invoices.advanceAccounting,
+  advanceType: schema.invoices.advanceType,
+  variant: schema.invoices.variant,
+  kind: schema.invoices.kind,
+  status: schema.invoices.status,
+  serviceFrom: schema.invoices.serviceFrom,
+  serviceTo: schema.invoices.serviceTo,
+  serviceDate: schema.invoices.serviceDate,
+  taxTreatment: schema.invoices.taxTreatment,
+  number: schema.invoices.number,
+  exemptRule: schema.invoices.exemptRule,
+  externalSource: schema.invoices.externalSource,
+  igDeliveryReportDate: schema.invoices.igDeliveryReportDate,
+};
+
 function invoiceMetadataReader(q: Db | Tx) {
   const snapshots = new Map<string, Promise<TaxMetadata | undefined>>();
   function snapshotById(id: string): Promise<TaxMetadata | undefined> {
-    let found = snapshots.get(id);
-    if (!found) {
-      found = q
-        .select({
-          id: schema.invoices.id,
-          issueDate: schema.invoices.issueDate,
-          correctsId: schema.invoices.correctsId,
-          replacesInvoiceId: schema.invoices.replacesInvoiceId,
-          advanceAccounting: schema.invoices.advanceAccounting,
-          advanceType: schema.invoices.advanceType,
-          variant: schema.invoices.variant,
-          kind: schema.invoices.kind,
-          status: schema.invoices.status,
-          serviceFrom: schema.invoices.serviceFrom,
-          serviceTo: schema.invoices.serviceTo,
-          serviceDate: schema.invoices.serviceDate,
-          taxTreatment: schema.invoices.taxTreatment,
-          number: schema.invoices.number,
-          exemptRule: schema.invoices.exemptRule,
-          externalSource: schema.invoices.externalSource,
-        })
+    const found =
+      snapshots.get(id) ??
+      q
+        .select(TAX_METADATA)
         .from(schema.invoices)
         .where(eq(schema.invoices.id, id))
         .then(([row]) => row);
-      snapshots.set(id, found);
-    }
+    snapshots.set(id, found);
     return found;
+  }
+  async function preload(ids: Iterable<string | null | undefined>): Promise<void> {
+    const missing = [...new Set(ids)].filter((id): id is string => !!id && !snapshots.has(id));
+    const rows = await inBloecken(missing, (block) => q.select(TAX_METADATA).from(schema.invoices).where(inArray(schema.invoices.id, block)));
+    for (const row of rows) snapshots.set(row.id, Promise.resolve(row));
   }
   async function snapshot(invoice: Reference): Promise<Reference> {
     if (!invoice.id) return invoice;
@@ -146,31 +156,13 @@ function invoiceMetadataReader(q: Db | Tx) {
     const supplied = Object.fromEntries(Object.entries(invoice).filter(([, value]) => value !== undefined));
     return { ...stored, ...supplied };
   }
-  return { snapshotById, snapshot };
+  return { snapshotById, snapshot, preload };
 }
 
-/**
- * Ein Leser je Auswertung/Schreibschritt, nie global: Korrekturkette, Leistungsdatum und Jahresverfahren nur einmal laden.
- * § 17 UStG: Korrekturen folgen der ursprünglichen Leistung, auch nach Versteuerungswechsel und Rechnungsaustausch.
- * § 13 UStG/UStAE 13.6: Bei ausdrücklich erbrachten Leistungen bestimmt das Leistungsjahr das Verfahren.
- */
-export function invoiceTaxReader(q: Db | Tx = db) {
-  const { snapshotById, snapshot } = invoiceMetadataReader(q);
-  const originals = new Map<string, Promise<Reference>>();
+/** Leistungstag, nach dem die Steuer entsteht; null, wenn das Rechnungsdatum gilt */
+function performanceReader(q: Db | Tx) {
   const performances = new Map<string, Promise<string | null>>();
-  const modes = new Map<number, Promise<Versteuerung>>();
-  async function original(invoice: Reference): Promise<Reference> {
-    const current = await snapshot(invoice);
-    const parentId = current.correctsId ?? (current.variant === null || current.advanceAccounting === "deferred" ? current.replacesInvoiceId : null);
-    if (!parentId) return current;
-    let found = originals.get(parentId);
-    if (!found) {
-      found = snapshotById(parentId).then((parent) => (parent ? original(parent) : current));
-      originals.set(parentId, found);
-    }
-    return found;
-  }
-  async function performanceDate(invoice: Reference): Promise<string | null> {
+  return async function performanceDate(invoice: Reference): Promise<string | null> {
     const load = async () =>
       invoice.advanceType === "teilleistung" || (invoice.variant === "schluss" && invoice.id && (await hasNewAdvance(invoice.id, q)))
         ? (invoice.serviceTo ?? invoice.serviceFrom ?? invoice.issueDate)
@@ -185,18 +177,59 @@ export function invoiceTaxReader(q: Db | Tx = db) {
       performances.set(invoice.id, date);
     }
     return date;
-  }
-  async function taxYear(invoice: Reference): Promise<number> {
-    const first = await original(invoice);
-    return kalenderjahr((await performanceDate(first)) ?? first.issueDate);
-  }
-  function modeForYear(year: number): Promise<Versteuerung> {
+  };
+}
+
+function yearModeReader(q: Db | Tx) {
+  const modes = new Map<number, Promise<Versteuerung>>();
+  return (year: number): Promise<Versteuerung> => {
     let mode = modes.get(year);
     if (!mode) {
       mode = versteuerungForYear(year, q);
       modes.set(year, mode);
     }
     return mode;
+  };
+}
+
+/** Hat die Rechnung eine festgeschriebene Ersatzrechnung? */
+async function finalErsetzt(q: Db | Tx, id: string): Promise<boolean> {
+  const [replacement] = await q
+    .select({ id: schema.invoices.id })
+    .from(schema.invoices)
+    .where(and(eq(schema.invoices.replacesInvoiceId, id), eq(schema.invoices.status, "final")))
+    .limit(1);
+  return replacement !== undefined;
+}
+
+/**
+ * Ein Leser je Auswertung/Schreibschritt, nie global: Korrekturkette, Leistungsdatum und Jahresverfahren nur einmal laden.
+ * § 17 UStG: Korrekturen folgen der ursprünglichen Leistung, auch nach Versteuerungswechsel und Rechnungsaustausch.
+ * § 13 UStG/UStAE 13.6: Bei ausdrücklich erbrachten Leistungen bestimmt das Leistungsjahr das Verfahren.
+ */
+export function invoiceTaxReader(q: Db | Tx = db) {
+  const { snapshotById, snapshot, preload } = invoiceMetadataReader(q);
+  const originals = new Map<string, Promise<Reference>>();
+  const performanceDate = performanceReader(q);
+  const modeForYear = yearModeReader(q);
+  async function original(invoice: Reference): Promise<Reference> {
+    const current = await snapshot(invoice);
+    const parentId = current.correctsId ?? (current.variant === null || current.advanceAccounting === "deferred" ? current.replacesInvoiceId : null);
+    if (!parentId) return current;
+    let found = originals.get(parentId);
+    if (!found) {
+      found = snapshotById(parentId).then((parent) => (parent ? original(parent) : current));
+      originals.set(parentId, found);
+    }
+    return found;
+  }
+  /** Anfang der Kette einer Rechnung, von der nur die Kennung da ist, etwa an einer Zahlung */
+  async function originalById(id: string): Promise<Reference> {
+    return original((await snapshotById(id))!);
+  }
+  async function taxYear(invoice: Reference): Promise<number> {
+    const first = await original(invoice);
+    return kalenderjahr((await performanceDate(first)) ?? first.issueDate);
   }
   async function companyMode(invoice: Reference) {
     return modeForYear(await taxYear(invoice));
@@ -219,6 +252,14 @@ export function invoiceTaxReader(q: Db | Tx = db) {
     return (await managedAdvance(invoice)) ? "soll" : companyMode(invoice);
   }
   /**
+   * Melden die Zahlungen die Umsatzsteuer (Ist, Anzahlung vor Leistung) oder die Rechnung und ihre Ausbuchungen (Soll)?
+   * postingMode sagt das nicht: Mit Anzahlungsplan nennt es auch bei Soll „ist“, obwohl die Ausbuchung dort Umsatzsteuer mindert.
+   */
+  async function paymentsReportVat(invoice: Reference): Promise<boolean> {
+    const first = await original(invoice);
+    return korrekturVorStart(first) || first.advanceType === "anzahlung" || (await companyMode(invoice)) === "ist";
+  }
+  /**
    * Derselbe Belegumfang wie im neuen Journalweg: Anforderungen, Papierstornos und Ersatz realisieren nicht erneut.
    * Echte Korrekturen der Schlussleistung bleiben eigene Entgeltänderungen; Altbelege behalten ihr Verfahren.
    * Entscheidung: https://github.com/Speicherstadt/haben/issues/750#issuecomment-6837873675
@@ -228,20 +269,20 @@ export function invoiceTaxReader(q: Db | Tx = db) {
     if (current.variant === null && current.replacesInvoiceId) return false;
     const first = await original(current);
     if (current.kind === "storno" && current.correctsId && first.variant === null && first.advanceAccounting !== "deferred") {
-      const [replacement] = await q
-        .select({ id: schema.invoices.id })
-        .from(schema.invoices)
-        .where(and(eq(schema.invoices.replacesInvoiceId, current.correctsId), eq(schema.invoices.status, "final")))
-        .limit(1);
-      if (replacement) return false;
+      if (await finalErsetzt(q, current.correctsId)) return false;
     }
     if (first.advanceAccounting !== "deferred") return true;
     if (first.variant === null) return false;
     return first.advanceType !== "anzahlung" && !current.replacesInvoiceId && !(current.kind === "storno" && first.variant === "schluss");
   }
-  async function date(invoice: Invoice): Promise<string> {
-    if (invoice.taxTreatment === "ig_lieferung") return invoice.igDeliveryReportDate ?? invoice.issueDate;
-    if (invoice.kind !== "rechnung") return invoice.issueDate;
+  /** Der Tag, an dem die Voranmeldung die Rechnung zählt; Storno und Korrektur an ihrem Tag oder am Alttag (altbuchung.ts) */
+  async function date(invoice: TaxMetadata): Promise<string> {
+    if (invoice.igDeliveryReportDate && invoice.taxTreatment === "ig_lieferung") return invoice.igDeliveryReportDate;
+    if (invoice.kind !== "rechnung") {
+      const davor = invoice.correctsId ? await snapshotById(invoice.correctsId) : undefined;
+      return davor ? tagDerMinderung(q, invoice, await date(davor)) : invoice.issueDate;
+    }
+    if (invoice.taxTreatment === "ig_lieferung") return invoice.issueDate;
     const performed = await performanceDate(invoice);
     // § 18b Satz 3 UStG: ausgeführte EU-Dienstleistung auch bei Ist im Leistungsmonat melden.
     if (performed && invoice.taxTreatment === "reverse_charge") return performed;
@@ -254,7 +295,32 @@ export function invoiceTaxReader(q: Db | Tx = db) {
     }
     return performed && advanceUsesPayments(invoice.taxTreatment) && (await companyMode(invoice)) === "soll" ? performed : invoice.issueDate;
   }
-  return { original, taxYear, modeForYear, companyMode, postingMode, paymentPostingMode, managedAdvance, invoicePostingAllowed, date };
+  /**
+   * Wie leistungstag, Storno und Korrektur aber am Alttag der Leistung davor. Er zählt auch, wenn ihre Buchung an ihrem eigenen
+   * Tag steht: Diese Umsätze liest die Voranmeldung aus den Rechnungen, nicht aus dem Journal.
+   */
+  async function leistungstagImZeitraum(invoice: TaxMetadata): Promise<string> {
+    const davor = invoice.kind !== "rechnung" && invoice.correctsId ? await snapshotById(invoice.correctsId) : undefined;
+    const tagDavor = davor && (await leistungstagImZeitraum(davor));
+    return tagDavor && istAlttag(tagDavor) ? tagDavor : leistungstag(invoice);
+  }
+  return {
+    /** Lädt viele Rechnungen mit einer Abfrage; vor einer Schleife, die sonst je Rechnung eine stellt */
+    preload,
+    snapshotById,
+    original,
+    originalById,
+    taxYear,
+    modeForYear,
+    companyMode,
+    postingMode,
+    paymentPostingMode,
+    paymentsReportVat,
+    managedAdvance,
+    invoicePostingAllowed,
+    date,
+    leistungstagImZeitraum,
+  };
 }
 
 /** Letzter Tag des Monats nach dem Datum (JJJJ-MM-TT) */
@@ -266,6 +332,7 @@ function lastDayOfNextMonth(date: string): string {
 export const invoiceTaxYear = (invoice: Reference, q: Db | Tx = db) => invoiceTaxReader(q).taxYear(invoice);
 export const invoicePostingMode = (invoice: Reference, q: Db | Tx = db) => invoiceTaxReader(q).postingMode(invoice);
 export const invoicePaymentPostingMode = (invoice: Reference, q: Db | Tx = db) => invoiceTaxReader(q).paymentPostingMode(invoice);
+export const paymentsReportVat = (invoice: Reference, q: Db | Tx = db) => invoiceTaxReader(q).paymentsReportVat(invoice);
 export const invoiceVatDate = (invoice: Invoice, q: Db | Tx = db) => invoiceTaxReader(q).date(invoice);
 export const managedAdvance = (invoice: Reference, q: Db | Tx = db) => invoiceTaxReader(q).managedAdvance(invoice);
 

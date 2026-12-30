@@ -1,3 +1,4 @@
+import { belegartWorte, type InvoiceDocumentType } from "./belegart.ts";
 import type { Cents } from "./money.ts";
 
 /*
@@ -68,12 +69,12 @@ export function invoiceEditProblem(i: Pick<InvoiceFacts, "status">): string | nu
 
 /** Was gegen Storno oder Korrektur einer Rechnung spricht; null = in Ordnung */
 export function cancellationProblem(
-  original: Pick<InvoiceFacts, "status" | "kind"> & { number: string | null },
+  original: Pick<InvoiceFacts, "status" | "kind"> & { number: string | null; documentType?: InvoiceDocumentType | null },
   facts: { cancelled: boolean; deductedIn: string | null },
   kinds: readonly InvoiceFacts["kind"][] = ["rechnung"],
 ): string | null {
   if (original.status !== "final" || !kinds.includes(original.kind)) return "Nur festgeschriebene Rechnungen können storniert oder korrigiert werden";
-  if (facts.cancelled) return `Die Rechnung ${original.number} ist bereits storniert`;
+  if (facts.cancelled) return `Die ${belegartWorte(original.documentType).wort} ${original.number} ist bereits storniert`;
   if (facts.deductedIn) return `Die Abschlagsrechnung ist in Schlussrechnung ${facts.deductedIn} abgezogen. Storniere zuerst die Schlussrechnung`;
   return null;
 }
@@ -113,11 +114,23 @@ export interface QuoteFacts {
   validUntil: string;
   /** Nummer der festgeschriebenen Revision, die diese Fassung ersetzt (#1570); null = jüngste Fassung */
   replacedBy: string | null;
+  /** Intervall der laufenden Positionen (#4218); null oder fehlt = keine */
+  recurrence?: string | null;
+  /** Keine einmalige Position, auch keine optionale: nichts zu berechnen als die wiederkehrende Rechnung */
+  nurLaufend?: boolean;
+  /** Es gibt feste oder vom Kunden gewählte einmalige Positionen; fehlt = ja */
+  einmaligGewaehlt?: boolean;
+  /** Wiederkehrende Rechnung aus den laufenden Positionen; null oder fehlt = keine angelegt */
+  recurringId?: string | null;
 }
+
+/** Abgerechnet ist, was angelegt ist, wenn nichts mehr fehlt: Rechnung über das Einmalige und Vorlage für das Laufende */
+const quoteBilled = (q: QuoteFacts) =>
+  Boolean(q.invoiceId || q.recurringId) && !(q.recurrence && !q.recurringId) && !(q.recurringId && !q.invoiceId && q.einmaligGewaehlt !== false);
 
 export function quoteStatus(q: QuoteFacts, today: string): QuoteListStatus {
   if (q.status === "draft") return "entwurf";
-  if (q.invoiceId) return "abgerechnet";
+  if (quoteBilled(q)) return "abgerechnet";
   if (q.replacedBy) return "ersetzt";
   if (q.decision) return q.decision;
   return q.validUntil < today ? "abgelaufen" : "offen";
@@ -131,23 +144,40 @@ function replacedProblem(q: Pick<QuoteFacts, "replacedBy">): string | null {
   return q.replacedBy ? `Das Angebot ist ersetzt durch ${q.replacedBy}; nur die jüngste Revision gilt.` : null;
 }
 
-/** Antwort des Kunden festhalten oder zurücknehmen: nur festgeschrieben, nicht ersetzt und solange keine Rechnung daraus entstanden ist */
-export function quoteDecisionProblem(q: Pick<QuoteFacts, "status" | "invoiceId" | "replacedBy">): string | null {
+/**
+ * Antwort des Kunden festhalten oder zurücknehmen: nur festgeschrieben, nicht ersetzt und solange keine Rechnung daraus
+ * entstanden ist. Mit wiederkehrender Rechnung bleibt „angenommen“; die Auswahl lässt sich weiter festhalten.
+ */
+export function quoteDecisionProblem(
+  q: Pick<QuoteFacts, "status" | "invoiceId" | "replacedBy" | "recurringId">,
+  decision: QuoteDecision | null,
+): string | null {
   if (q.status !== "final") return "Das Angebot ist noch ein Entwurf.";
   if (q.invoiceId) return "Aus dem Angebot ist bereits eine Rechnung entstanden.";
+  if (q.recurringId && decision !== "angenommen") return "Aus dem Angebot ist bereits eine wiederkehrende Rechnung entstanden.";
   return replacedProblem(q);
 }
 
 /** Rechnung aus dem Angebot: festgeschrieben, noch nicht abgerechnet, nicht abgelehnt, nicht ersetzt */
-export function quoteInvoiceProblem(q: Pick<QuoteFacts, "status" | "invoiceId" | "decision" | "replacedBy">): string | null {
+export function quoteInvoiceProblem(q: Pick<QuoteFacts, "status" | "invoiceId" | "decision" | "replacedBy" | "nurLaufend">): string | null {
   if (q.status !== "final") return "Nur festgeschriebene Angebote lassen sich abrechnen.";
+  if (q.nurLaufend) return "Das Angebot hat nur laufende Positionen; lege die wiederkehrende Rechnung an.";
   if (q.invoiceId) return "Aus dem Angebot ist bereits eine Rechnung entstanden.";
   if (q.decision === "abgelehnt") return "Das Angebot ist als abgelehnt markiert.";
   return replacedProblem(q);
 }
 
+/** Wiederkehrende Rechnung aus den laufenden Positionen (#4218): nur festgeschrieben, nicht abgelehnt, nicht ersetzt, einmal */
+export function quoteRecurringProblem(q: Pick<QuoteFacts, "status" | "decision" | "replacedBy" | "recurrence" | "recurringId">): string | null {
+  if (q.status !== "final") return "Das Angebot ist noch ein Entwurf.";
+  if (!q.recurrence) return "Das Angebot hat keine laufenden Positionen.";
+  if (q.recurringId) return "Zum Angebot gibt es schon eine wiederkehrende Rechnung.";
+  if (q.decision === "abgelehnt") return "Das Angebot ist als abgelehnt markiert.";
+  return replacedProblem(q);
+}
+
 /** Belege, die auf eine Fassung zeigen: Rechnungen (auch Abschläge, ohne stornierte) und Auftragsbestätigungen */
-export type QuoteFollowUps = { invoice: boolean; orderConfirmation: boolean };
+export type QuoteFollowUps = { invoice: boolean; orderConfirmation: boolean; recurringId?: string | null };
 
 /**
  * Neue Revision (#1570): aus einer festgeschriebenen Fassung, auch abgelaufen oder abgelehnt. Nach Annahme oder Abrechnung
@@ -158,9 +188,25 @@ export function quoteRevisionProblem(q: Pick<QuoteFacts, "status" | "invoiceId" 
   if (q.status !== "final") return "Das Angebot ist noch ein Entwurf; ändere es direkt.";
   if (q.invoiceId || followUps.invoice) return "Zum Angebot gibt es schon eine Rechnung; eine neue Revision ist nicht mehr möglich.";
   if (followUps.orderConfirmation) return "Zum Angebot gibt es schon eine Auftragsbestätigung; eine neue Revision ist nicht mehr möglich.";
+  if (followUps.recurringId) return "Zum Angebot gibt es schon eine wiederkehrende Rechnung; eine neue Revision ist nicht mehr möglich.";
   if (q.decision === "angenommen") return "Das Angebot ist angenommen; eine neue Revision ist nicht mehr möglich.";
   return q.replacedBy ? `Das Angebot ist schon ersetzt durch ${q.replacedBy}; die neue Revision geht von dort aus.` : null;
 }
+
+/** Nachfassen per E-Mail (#4052): nur solange der Kunde noch antworten kann. Mit einem Folgebeleg hat er das getan, auch wenn die Annahme zurückgenommen ist */
+export function quoteReminderProblem(q: QuoteFacts, followUps: QuoteFollowUps, today: string): string | null {
+  if (q.status !== "final") return "Das Angebot ist noch ein Entwurf.";
+  if (q.invoiceId || followUps.invoice) return "Zum Angebot gibt es schon eine Rechnung.";
+  if (followUps.orderConfirmation) return "Zum Angebot gibt es schon eine Auftragsbestätigung.";
+  if (followUps.recurringId) return "Zum Angebot gibt es schon eine wiederkehrende Rechnung.";
+  if (q.replacedBy) return replacedProblem(q);
+  if (q.decision) return `Das Angebot ist schon ${q.decision}.`;
+  return q.validUntil < today ? "Das Angebot ist abgelaufen; eine neue Revision nennt ein neues Datum." : null;
+}
+
+/** „Zu erledigen“ erinnert höchstens so viele Tage vor dem Ablauf (Einstellungen › Rechnungen, #4052) */
+export const MAX_QUOTE_REMINDER_DAYS = 90;
+export const DEFAULT_QUOTE_REMINDER_DAYS = 7;
 
 const revisionSuffix = (revision: number | null) => (revision && revision > 1 ? ` Rev. ${revision}` : "");
 
@@ -174,9 +220,12 @@ export function quoteBaseNumber(number: string, revision: number | null): string
   return number.slice(0, number.length - revisionSuffix(revision).length);
 }
 
-/** Festgeschriebene, nicht stornierte Abschläge eines Angebots: Gibt es sie, rechnet nur noch die Schlussrechnung ab */
-export function finalAbschlaege<T extends { variant: string | null; status: string; cancelled: boolean }>(billing: T[]): T[] {
-  return billing.filter((b) => b.variant === "abschlag" && b.status === "final" && !b.cancelled);
+/**
+ * Festgeschriebene, nicht stornierte Abschläge eines Angebots: Gibt es sie, rechnet nur noch die Schlussrechnung ab. Einen
+ * durch Korrekturen ganz zurückgenommenen zieht sie nicht ab, er zählt deshalb nicht mit (#3861)
+ */
+export function finalAbschlaege<T extends { variant: string | null; status: string; cancelled: boolean; rest: number }>(billing: T[]): T[] {
+  return billing.filter((b) => b.variant === "abschlag" && b.status === "final" && !b.cancelled && b.rest !== 0);
 }
 
 // Voranmeldungen -----------------------------------------------------------------------------------------------

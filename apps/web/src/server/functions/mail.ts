@@ -1,13 +1,19 @@
 import { createServerFn } from "@tanstack/react-start";
+import { z } from "zod";
+import { requireFreshLogin } from "../frische-anmeldung.ts";
 import {
+  bounceCheckStatus,
   deleteMailSettings,
   lastMails,
   mailPreferencesSchema,
   saveMailPreferences,
   mailSettingsSchema,
   mailSettingsSummary,
+  mailSignatureSchema,
   mailTemplatesSchema,
+  mailTargetChanged,
   saveMailSettings,
+  saveMailSignature,
   saveMailTemplates,
   sendTestMail,
   SMTP_PRESETS,
@@ -23,11 +29,13 @@ export const getMailSettings = createServerFn({ method: "GET" })
     systemRecipient: await systemRecipient(),
     presets: SMTP_PRESETS,
     last: await lastMails(),
+    /** Suche nach Zustellberichten (#4222) */
+    bounceCheck: await bounceCheckStatus(),
     /** Vorgabe für den Absendernamen, solange keiner eingetragen ist */
     companyName: (await loadCompany()).name,
   }));
 
-/** Karte „E-Mail-Vorlagen“ (#2501): Vorlagen und benannte Vorlagen, ohne den Zugang */
+/** Karte „E-Mail-Vorlagen“ (#2501): Vorlagen, benannte Vorlagen und die der Markenprofile (#245), ohne den Zugang */
 export const saveMailTemplatesFn = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(mailTemplatesSchema)
@@ -36,10 +44,20 @@ export const saveMailTemplatesFn = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+/** Karte „Signatur“ (#4021): Signatur und Schalter für das Logo, dazu die der Markenprofile, ohne den Zugang */
+export const saveMailSignatureFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(mailSignatureSchema)
+  .handler(async ({ data, context }) => {
+    await saveMailSignature(context.user.id, data);
+    return { ok: true };
+  });
+
 export const saveMail = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(mailSettingsSchema)
   .handler(async ({ data, context }) => {
+    if (await mailTargetChanged(data)) requireFreshLogin(context.user.signedInAt, "Den E-Mail-Zugang änderst du");
     await saveMailSettings(context.user.id, data);
     return { ok: true };
   });
@@ -55,6 +73,12 @@ export const saveMailPreferencesFn = createServerFn({ method: "POST" })
 export const sendMailTest = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .handler(async ({ context }) => sendTestMail(context.user.id));
+
+/** Test-Mail unter dem Absender eines Markenprofils (#245) */
+export const sendMarkenTestMail = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(z.uuid())
+  .handler(async ({ data, context }) => sendTestMail(context.user.id, data));
 
 export const removeMail = createServerFn({ method: "POST" })
   .middleware([authMiddleware])

@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { NAV_BACKGROUNDS, type Rechtsform } from "@haben/core";
 import { describe, expect, it } from "vitest";
+import { steuerberatungSieht } from "./rollen.ts";
 import type { IconName } from "../components/Icon.tsx";
 import { AUSBLENDBAR, BEREICHE } from "./bereiche.ts";
 import {
@@ -248,7 +249,20 @@ describe("sichtbareNavSeiten", () => {
         { id: "1", name: "Wiki", url: "https://wiki.example", openMode: "frame", position: "after" },
       ],
     });
-    expect(stb.map((s) => s.to)).toEqual(["/steuerberatung", "/auswertungen", "/buchungen", "/konten", "/belege", "/rechnungen", "https://portal.example"]);
+    expect(stb.map((s) => s.to)).toEqual([
+      ...["/steuerberatung", "/auswertungen", "/buchungen", "/konten", "/belege", "/rechnungen"],
+      ...[
+        "/auswertungen/bwa",
+        "/auswertungen/kunden",
+        "/auswertungen/liquiditaet",
+        "/auswertungen/vertraege",
+        "/auswertungen/vorpruefung",
+        "/auswertungen/planung",
+        "https://portal.example",
+      ],
+    ]);
+    // Nur Seiten, die sie öffnen kann
+    for (const { to } of stb.filter((s) => !s.externalTarget)) expect(steuerberatungSieht(to), to).toBe(true);
   });
 
   it("gibt den Modus nur an Betreiber-Links mit passesMode weiter (#3394)", () => {
@@ -279,6 +293,10 @@ describe("eigeneSeiteZiel (#3394)", () => {
     expect(eigeneSeiteZiel({ ...seite, openMode: "new_tab", passesMode: true }, "system").to).toBe("https://portal.example/a?b=1&modus=system#c");
     expect(eigeneSeiteZiel({ ...seite, openMode: "new_tab" }, "dunkel").to).toBe(seite.url);
     expect(eigeneSeiteZiel({ ...seite, openMode: "same_tab", passesMode: true }, null).to).toBe(seite.url);
+  });
+
+  it.each(["frame", "new_tab", "same_tab"] as const)("führt gesperrte Seiten mit %s zum Hinweis in Haben statt zur Seite", (openMode) => {
+    expect(eigeneSeiteZiel({ ...seite, openMode, blocked: true }, "hell")).toEqual({ to: "/seiten/$id", params: { id: "betreiber-1" }, icon: "embed" });
   });
 
   it("lässt eingebettete Seiten bei ihrer Route", () => {

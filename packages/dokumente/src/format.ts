@@ -1,5 +1,5 @@
 import { parseTextBlocks, parseTextFormatting, skontoFristen, type FormattedTextRun, type SkontoFrist, type TextBlock } from "@haben/core";
-import { TEXTS, type Texts } from "./i18n.ts";
+import { correctedTexts, TEXTS, type Texts } from "./i18n.ts";
 import type { DirectDebit, InvoiceDocument, OrderReferences, Seller } from "./types.ts";
 
 /** "2026-10-02" → "02.10.2026" */
@@ -33,7 +33,7 @@ export function servicePeriod(doc: InvoiceDocument): { from: string; to: string 
 
 type PaymentFields = Pick<
   InvoiceDocument,
-  "kind" | "totals" | "issueDate" | "dueDate" | "skonto" | "directDebit" | "paidPayment" | "paymentText" | "statusPaymentText" | "skontoTexts"
+  "kind" | "totals" | "issueDate" | "dueDate" | "skonto" | "directDebit" | "paidPayment" | "paymentText" | "statusPaymentText" | "skontoTexts" | "corrects"
 >;
 
 export function paidInvoicePayment(doc: Pick<InvoiceDocument, "kind" | "totals" | "paidPayment">): InvoiceDocument["paidPayment"] {
@@ -66,9 +66,9 @@ export function invoiceSkonto(doc: PaymentFields): SkontoFrist[] {
 /** Zahlungssatz unter der Summe, mit Skonto je Stufe; das XML bleibt wie BT-20 und BT-120 deutsch (siehe i18n.ts) */
 export function paymentSentence(doc: PaymentFields, t: Texts = TEXTS.de): string {
   // Auch ein positives Korrekturstorno bestätigt nur die Stornierung (https://github.com/Speicherstadt/haben/pull/821#issuecomment-6849630322).
-  if (doc.kind === "storno") return doc.statusPaymentText ?? t.cancellation;
+  if (doc.kind === "storno") return doc.statusPaymentText ?? correctedTexts(t, doc.corrects).cancellation;
   // Eine Rechnungskorrektur belegt eine Minderung, noch keine Auszahlung (Verrechnung: #274).
-  if (doc.totals.gross < 0 && doc.kind === "korrektur") return doc.statusPaymentText ?? t.correction;
+  if (doc.totals.gross < 0 && doc.kind === "korrektur") return doc.statusPaymentText ?? correctedTexts(t, doc.corrects).correction;
   if (doc.totals.gross < 0) return doc.statusPaymentText ?? t.noPayment;
   if (doc.totals.gross === 0) return doc.statusPaymentText ?? t.noPayment;
   const paid = paidInvoicePayment(doc);
@@ -108,17 +108,27 @@ export function accountHolder(seller: Pick<Seller, "name" | "kontoinhaber">): st
   return seller.kontoinhaber?.trim() || seller.name;
 }
 
-const REFERENCE_KEYS = ["buyerOrder", "sellerOrder", "despatchAdvice"] as const;
+/** Reihenfolge im Kopfblock: was der Kunde zum Zuordnen braucht, zuerst */
+const REFERENCE_KEYS = [
+  "buyerOrder",
+  "contract",
+  "project",
+  "sellerOrder",
+  "despatchAdvice",
+  "receivingAdvice",
+  "tender",
+  "invoicedObject",
+  "buyerAccounting",
+] as const;
 
 /**
  * Nur die gesetzten Referenzen, getrimmt und ohne Steuerzeichen; Leerzeichen allein zählen als keine. Steuerzeichen (etwa
- * aus einer kopierten Bestellnummer) verbietet XML 1.0 (Production [2] Char), und keine Schrift kann sie im PDF/A setzen.
+ * aus einer kopierten Bestellnummer) kann keine Schrift im PDF/A setzen, und die meisten verbietet XML 1.0 (Production [2] Char).
  */
 export function presentReferences(references: OrderReferences | undefined): OrderReferences {
   const present: OrderReferences = {};
-  for (const key of REFERENCE_KEYS) {
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: Steuerzeichen sind hier gesucht
-    const value = references?.[key]?.replace(/[\u0000-\u001F\u007F]/g, "").trim();
+  for (const key of [...REFERENCE_KEYS, "invoicedObjectScheme"] as const) {
+    const value = references?.[key]?.replace(/\p{Cc}/gu, "").trim();
     if (value) present[key] = value;
   }
   return present;
@@ -132,8 +142,9 @@ export interface MetaZeile {
 }
 
 /**
- * Zeilen für den Kopfblock im PDF: „Ihre Bestellung 4500012345“ usw., in der Reihenfolge Bestellung, Auftrag, Lieferschein.
- * Die Bestellung des Kunden zählt zu den Kerndaten (oft verlangt); Auftrag und Lieferschein sind weitere Referenzen.
+ * Zeilen für den Kopfblock im PDF: „Ihre Bestellung 4500012345“ usw. in der Reihenfolge von REFERENCE_KEYS. Die Bestellung
+ * des Kunden zählt zu den Kerndaten (oft verlangt); alle anderen sind weitere Referenzen. Das Schema des Abrechnungsobjekts
+ * (BT-18-1) steht nur in der E-Rechnung.
  */
 export function referenceMeta(references: OrderReferences | undefined, t: Pick<Texts, "orderReferences">): MetaZeile[] {
   const present = presentReferences(references);

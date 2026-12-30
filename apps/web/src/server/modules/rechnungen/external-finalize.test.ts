@@ -4,6 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
 import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 import type { UmsatzStand } from "./umsatzgrenze.ts";
+import { referenzWerte } from "../../../lib/referenzen.ts";
 
 describe.skipIf(!testDatabaseUrl)("Entwürfe einer externen Quelle festschreiben und versenden (#1918)", () => {
   let rechnungen: typeof import("./index.ts");
@@ -128,10 +129,18 @@ describe.skipIf(!testDatabaseUrl)("Entwürfe einer externen Quelle festschreiben
   it("fasst keine Entwürfe einer anderen Quelle und keine ohne externe Referenz an", async () => {
     const etsy = await ebayDraft({}, { externalSource: "etsy", externalId: "4711" });
     expect(await run(etsy.id)).toMatchObject({ ok: false, code: "forbidden" });
-    const manual = await rechnungen.createDraft(actor, rechnungen.draftSchema.parse({ ...(await rechnungen.getInvoice(etsy.id))!.invoice, lines: [] }));
+    const { invoice } = (await rechnungen.getInvoice(etsy.id))!;
+    const manual = await rechnungen.createDraft(actor, rechnungen.draftSchema.parse({ ...invoice, ...referenzWerte(invoice), lines: [] }));
     expect(await run(manual.id)).toMatchObject({ ok: false, code: "unprocessable" });
     expect(await status(etsy.id)).toBe("draft");
   }, 30_000);
+
+  it("schreibt keinen Entwurf mit der Quelle übernommener Rechnungen fest, auch nicht einen aus einer früheren Version", async () => {
+    const draft = await ebayDraft({}, { externalSource: "fremdsystem", externalId: "RE-2026-0001" });
+    const result = await external.finalizeExternalDraft(apiActor, draft.id, { source: "fremdsystem", senden: false, umsatzStand: kleinunternehmerStand });
+    expect(result).toMatchObject({ ok: false, code: "forbidden" });
+    expect((await rechnungen.getInvoice(draft.id))!.invoice.status).toBe("draft");
+  });
 
   it("verlangt „Bereits bezahlt“ und meldet die Hinweise des Editors, ohne etwas zu schreiben", async () => {
     const offen = await ebayDraft(UEBERWEISUNG, { externalSource: "ebay", externalId: "1" });
@@ -337,6 +346,49 @@ describe.skipIf(!testDatabaseUrl)("Entwürfe einer externen Quelle festschreiben
       await holderSql.end();
     }
   }, 30_000);
+
+  it("wird der Entwurf zur Abschlagsrechnung, während das Festschreiben auf die Sperre wartet: nichts festgeschrieben", async () => {
+    const draft = await ebayDraft();
+    let festschreiben!: ReturnType<typeof run>;
+    await sql.begin(async (tx) => {
+      await tx`select id from invoices where id = ${draft.id} for update`;
+      festschreiben = run(draft.id);
+      await wartetAufSperre();
+      await tx`update invoices set variant = 'abschlag', advance_type = 'anzahlung' where id = ${draft.id}`;
+    });
+    expect(await festschreiben).toMatchObject({ ok: false, code: "unprocessable", message: expect.stringMatching(/nur in Haben/) });
+    expect(await status(draft.id)).toBe("draft");
+  }, 30_000);
+
+  it("schreibt Abschlags- und Schlussrechnungen weder fest noch versendet es sie (#3873)", async () => {
+    await mailSettings();
+    const nurInHaben = { ok: false, code: "unprocessable", message: expect.stringMatching(/Abschlags- und Schlussrechnungen.*nur in Haben/) };
+    const abschlag = await ebayDraft({ variant: "abschlag" });
+    for (const senden of [false, true]) {
+      expect(await run(abschlag.id, senden)).toMatchObject(nurInHaben);
+      expect(await runUnbezahlt(abschlag.id, senden)).toMatchObject(nurInHaben);
+    }
+    expect(await status(abschlag.id)).toBe("draft");
+
+    // Von Hand in Haben festgeschrieben: Auch der Versand bleibt dort
+    await rechnungen.finalizeInvoice(actor, abschlag.id, kleinunternehmerStand);
+    expect(await runUnbezahlt(abschlag.id, true)).toMatchObject(nurInHaben);
+
+    const schluss = await ebayDraft(
+      {
+        variant: "schluss",
+        deducts: [abschlag.id],
+        lines: [{ description: "Steuer-Software 2026", quantity: 3000, unit: "Stk.", unitPrice: 1_990, taxRate: 0 }],
+      },
+      { externalSource: "ebay", externalId: "schluss" },
+    );
+    expect(await runUnbezahlt(schluss.id, true)).toMatchObject(nurInHaben);
+    expect(await status(schluss.id)).toBe("draft");
+    expect(sent).toEqual([]);
+
+    const fremd = await ebayDraft({ variant: "abschlag" }, { externalSource: "etsy", externalId: "abschlag" });
+    expect(await run(fremd.id)).toMatchObject({ ok: false, code: "forbidden" });
+  }, 60_000);
 
   it("versendet keine stornierte Rechnung, mit und ohne den Schalter; ohne senden kommt sie zurück", async () => {
     await mailSettings();

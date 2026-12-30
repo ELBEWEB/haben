@@ -2,15 +2,23 @@ import { tabTitel } from "../../lib/tab-titel.ts";
 import { Link, createFileRoute, redirect, useNavigate, useRouter } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod/mini";
-import { TransactionStatus } from "../../components/BankStatus.tsx";
-import { UmsatzBetrag, useGebuehrZeilen } from "../../components/BankGebuehr.tsx";
+import { type GebuehrZeilen, UmsatzBetrag, useGebuehrZeilen } from "../../components/BankGebuehr.tsx";
 import { formatDate } from "../../lib/format.ts";
-import { getBankOverview, getBankTransaction } from "../../server/functions/bank.ts";
+import { getBankOverview, getBankTransaction, getRueckleitungMeldung } from "../../server/functions/bank.ts";
 import { BANK_WECHSEL_GRUPPE } from "../../lib/tastenkuerzel.ts";
 import { useTastenkuerzel } from "../../lib/use-tastenkuerzel.ts";
-import { ListenKopf, useBestaetigen, useLeertasteMarkiert, VorschlagText, ZeilenMarkierung } from "../../components/BankBestaetigen.tsx";
+import {
+  ListenKopf,
+  useBestaetigen,
+  useEnterBestaetigt,
+  useLeertasteMarkiert,
+  UmsatzStatus,
+  ZeileBestaetigen,
+  ZeilenMarkierung,
+} from "../../components/BankBestaetigen.tsx";
 import { BankSortierKopf } from "../../components/BankSortierKopf.tsx";
-import { type Data, nextOpenAfter, umsatzGrenzeText, zuordnungsOptionen } from "./-bank-daten.ts";
+import { VorgemerkteUmsaetze } from "../../components/BankVorgemerkt.tsx";
+import { type Data, nextOpenAfter, sprungZiel, umsatzGrenzeText, zuordnungsOptionen } from "./-bank-daten.ts";
 import { Fortschritt, LeereListe, useNaechsterOffener } from "./-bank-fortschritt.tsx";
 import { AllocationPanel } from "./-bank-zuordnung.tsx";
 import { useFintsZustand } from "../../components/FintsAbruf.tsx";
@@ -19,8 +27,9 @@ import { abrufZugang } from "../../lib/kontenkarten-store.ts";
 import { useDateiImport } from "./-bank-konto.tsx";
 import { useImportAusAdresse } from "./-bank-datei-konto.tsx";
 import { NameUndZweckDialog } from "./-bank-name-zweck.tsx";
-import { UMSATZ_SUCHE_MAX, UmsatzFilter } from "./-bank-filter.tsx";
-import { textInAdresse } from "../../components/ListenFilter.tsx";
+import { UmsatzFilter } from "./-bank-filter.tsx";
+import { UMSATZ_SUCHE_MAX } from "./-bank-suche.ts";
+import { textInAdresse } from "../../lib/text-in-adresse.ts";
 import { isoDatum } from "../../lib/listen-zeitraum.ts";
 import { AmazonAbrufStatus, useAmazonAbruf } from "../../components/AmazonAbruf.tsx";
 import { amazonSpEingerichtetFn } from "../../server/functions/amazon.ts";
@@ -52,6 +61,8 @@ const searchSchema = z.object({
   /** Ergebnis der Rückleitung von der Bank */
   abruf: z.optional(z.enum(["ok", "fehler"])),
   meldung: z.optional(z.string().check(z.maxLength(500))),
+  /** Belegt, dass Haben die Meldung geschrieben hat; ohne steht nur der allgemeine Text da */
+  siegel: z.optional(z.string().check(z.maxLength(100))),
   /** Nach der Rückleitung: Zustimmung, deren Konten noch zu wählen sind (#2168) */
   wahl: z.optional(z.uuid()),
   /** „Umsätze importieren“ aus der Schnellsuche: Fokus auf den Import am gewählten Konto */
@@ -80,7 +91,9 @@ export const Route = createFileRoute("/_app/bank")({
   // Der gewählte Umsatz steht nicht in loaderDeps: Sein Wechsel lädt nur seine Details (useUmsatzDetails), nicht die Liste.
   // Gelesen wird er hier für das erste Laden und für router.invalidate nach einer Buchung.
   loader: async ({ deps, location }) => {
-    const [overview, amazonAbruf] = await Promise.all([
+    // Wie `umsatz` nicht in loaderDeps: Die Meldung gehört nur zum Laden nach der Rückleitung
+    const { meldung, siegel } = location.search as z.infer<typeof searchSchema>;
+    const [overview, amazonAbruf, rueckleitung] = await Promise.all([
       getBankOverview({
         data: {
           konto: deps.konto,
@@ -100,9 +113,10 @@ export const Route = createFileRoute("/_app/bank")({
       }),
       // „Amazon Datenabruf“ nur mit eingerichtetem Zugang (#1947)
       amazonSpEingerichtetFn(),
+      meldung && siegel ? getRueckleitungMeldung({ data: { meldung, siegel } }) : null,
     ]);
     if (overview.adresseAlle) throw redirect({ to: "/bank", search: { ...(location.search as z.infer<typeof searchSchema>), konto: "alle" }, replace: true });
-    return { ...overview, amazonAbruf };
+    return { ...overview, amazonAbruf, rueckleitung };
   },
   head: () => ({ meta: [{ title: tabTitel("Bank") }], links: [{ rel: "stylesheet", href: bankStyles }] }),
   component: BankPage,
@@ -111,11 +125,11 @@ export const Route = createFileRoute("/_app/bank")({
 /** J/K springen zum nächsten bzw. vorigen Umsatz */
 function useUmsatzTasten(transactions: Data["transactions"], index: number) {
   const navigate = useNavigate({ from: "/bank" });
-  const jump = (step: number) => {
-    const next = transactions[index + step];
+  const jump = (step: 1 | -1) => {
+    const next = sprungZiel(transactions, index, step, document.activeElement?.id ?? "");
     if (!next) return false;
-    void navigate({ search: (prev) => ({ ...prev, umsatz: next.id }), replace: true });
-    document.getElementById(`tx-${next.id}`)?.focus();
+    void navigate({ search: (prev) => ({ ...prev, umsatz: next }), replace: true });
+    document.getElementById(`tx-${next}`)?.focus();
   };
   useTastenkuerzel(BANK_WECHSEL_GRUPPE, { naechster: () => jump(1), voriger: () => jump(-1) });
 }
@@ -180,8 +194,8 @@ function BankPage() {
     fintsZustand,
     connecting,
     setConnecting,
-    result: search.abruf ? { ok: search.abruf === "ok", message: search.meldung ?? "" } : null,
-    wahl: search.wahl ? { id: search.wahl, hinweis: search.meldung ?? null } : null,
+    result: search.abruf ? { ok: search.abruf === "ok", message: data.rueckleitung ?? "" } : null,
+    wahl: search.wahl ? { id: search.wahl, hinweis: data.rueckleitung } : null,
     von: "/bank",
   });
   // Die Meldungen des Amazon-Abrufs stehen bei denen des Dateiimports; schließen schließt sie auch auf dem Server (#2209)
@@ -195,7 +209,7 @@ function BankPage() {
   const nameKonto = data.accounts.find((a) => a.id === nameFuer);
   const { vonHand, eintragenDialog } = useVonHand(data);
   const zuVerbindungen = () => void navigate({ to: "/einstellungen", search: { bereich: "bank" } });
-  // „Alle abrufen“ ruft Enable Banking, FinTS und Zahlungsdienstleister ab; die Stores holen ihre Berichte selbst (#2900)
+  // „Alle abrufen“ ruft Enable Banking, FinTS, Vivid und Zahlungsdienstleister ab; die Stores holen ihre Berichte selbst (#2900)
   const hatVerbindungen = data.karten.karten.some((k) => abrufZugang(k.zugang));
   const aktionen = (k: Kontokarte | "alle") =>
     kartenAktionen(k, {
@@ -213,6 +227,8 @@ function BankPage() {
 
   const bestaetigen = useBestaetigen(sichtbar);
   useLeertasteMarkiert(bestaetigen);
+  // Nur ein Umsatz, den jemand gewählt hat: Nach dem Buchen wählt die Seite sonst den nächsten vor, und Enter buchte ihn gleich mit
+  useEnterBestaetigt(bestaetigen, data.laedt || search.umsatz !== data.detail?.transaction.id ? undefined : search.umsatz);
   useUmsatzTasten(sichtbar, index);
 
   // Derselbe Bereich in beiden Zweigen unten: Mit dem ersten Konto, etwa nach dem Verbinden über FinTS, bleibt er stehen,
@@ -235,6 +251,7 @@ function BankPage() {
         {data.accounts.length > 0 && <KontoAktionen karte={karte} abruf={abruf} punkte={aktionen(karte ?? "alle")} />}
       </div>
       {datei.zielFeld}
+      {abruf.ansage}
 
       {data.accounts.length === 0 ? (
         <>
@@ -259,6 +276,7 @@ function BankPage() {
             data={data}
             abruf={abruf}
             dateiFuer={datei.oeffnenFuer}
+            vonHand={vonHand}
             zuVerbindungen={zuVerbindungen}
           />
           {bereich}
@@ -296,7 +314,7 @@ function useZumPanel(selectedId: string | undefined) {
   return { panel, setGewaehlt };
 }
 
-type Zeilen = ReturnType<typeof useGebuehrZeilen<Data["transactions"][number]>>;
+type Zeilen = GebuehrZeilen<Data["transactions"][number]>;
 
 /** Umsätze links, der gewählte mit seiner Zuordnung im Panel rechts */
 function UmsatzListe({
@@ -325,6 +343,7 @@ function UmsatzListe({
         <ListenKopf b={bestaetigen}>
           <BankSortierKopf sort={search.sort ?? "datum"} dir={search.dir ?? "ab"} />
         </ListenKopf>
+        <VorgemerkteUmsaetze umsaetze={data.vormerkungen} kontoName={data.allAccounts ? accountName : null} />
         <LeereListe data={data} />
         {zeilen.map(({ umsatz: tx, gebuehr }) => (
           <div key={tx.id} className="tx-wrap">
@@ -346,20 +365,10 @@ function UmsatzListe({
               </span>
               <UmsatzBetrag betrag={tx.amount} gebuehr={gebuehr?.amount ?? null} />
               <span>
-                {tx.bestaetigung ? (
-                  <VorschlagText text={tx.bestaetigung.text} />
-                ) : (
-                  <>
-                    <TransactionStatus tx={tx} />
-                    {tx.automatisch && (
-                      <span className="small muted" style={{ display: "block" }}>
-                        automatisch zugeordnet
-                      </span>
-                    )}
-                  </>
-                )}
+                <UmsatzStatus tx={tx} />
               </span>
             </Link>
+            {tx.bestaetigung && <ZeileBestaetigen id={tx.id} b={bestaetigen} label={tx.counterpartyName || "Umsatz"} text={tx.bestaetigung.text} />}
           </div>
         ))}
         {data.grenze && (
@@ -377,7 +386,7 @@ function UmsatzListe({
             nextOpenId={nextOpenAfter(sichtbar, detail.transaction.id)}
             gebuehr={zeilen.find((z) => z.umsatz.id === selectedId)?.gebuehr ?? null}
             naechster={naechster}
-            laedt={data.laedt}
+            laedt={data.laedt || bestaetigen.busy}
           />
         ) : (
           <aside className="card" aria-label="Zuordnung">

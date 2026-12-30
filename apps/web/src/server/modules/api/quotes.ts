@@ -1,8 +1,12 @@
-import { mitFestemSatz } from "@haben/core";
+import { ohneEuKunde } from "../../../lib/eu-kunde.ts";
+import { arbeitskostenFelder, mitFestemSatz } from "@haben/core";
 import type { z } from "zod";
+import { kontaktReferenzen, referenzWerte } from "../../../lib/referenzen.ts";
 import {
+  confirmedQuantities,
   createQuoteDraft,
   deleteQuoteDraft,
+  draftChangedSince,
   findQuoteIdByReference,
   getQuote,
   listQuotes,
@@ -10,12 +14,15 @@ import {
   quoteDraftInputOf,
   quoteDraftSchema,
   updateQuoteDraft,
+  withDraftVersion,
 } from "../rechnungen/index.ts";
 import { getContact } from "../stammdaten/index.ts";
 import { isUniqueViolation } from "../../errors.ts";
-import { fail, noContent, notFound, ok, validate, type ApiRequest, type ApiResult, type Issue } from "./http.ts";
+import { repeatWhenDraftChanged } from "./draft-changed.ts";
+import { fail, issuesOnlyAt, noContent, notFound, ok, validate, type ApiRequest, type ApiResult } from "./http.ts";
 import { contactProblem } from "./invoices.ts";
 import { kundenSteuer } from "./kontakt-steuer.ts";
+import { vorgabenNachKundenwechsel } from "./kontakt-vorgaben.ts";
 import { deliveryAddressOf } from "./schemas.ts";
 import { quoteDraftCreateSchema, quoteDraftPatchSchema, quoteQuerySchema, type quoteSchema, type quoteSummarySchema } from "./quotes-schemas.ts";
 
@@ -50,18 +57,17 @@ function summaryOut(row: ListRow, baseUrl: string): z.output<typeof quoteSummary
   };
 }
 
-function quoteOut(row: ListRow, { quote, lines, choices }: Detail, baseUrl: string): z.output<typeof quoteSchema> {
+function quoteOut(row: ListRow, { quote, lines, choices }: Detail, confirmed: Map<number, number>, baseUrl: string): z.output<typeof quoteSchema> {
   return {
     ...summaryOut(row, baseUrl),
     externalSource: quote.externalSource,
     externalId: quote.externalId,
+    kundenart: quote.buyer?.kundenart ?? null,
     serviceFrom: quote.serviceFrom,
     serviceTo: quote.serviceTo,
     intro: quote.intro,
     note: quote.note,
-    buyerOrderReference: quote.buyerOrderReference,
-    sellerOrderReference: quote.sellerOrderReference,
-    despatchAdviceReference: quote.despatchAdviceReference,
+    ...referenzWerte(quote),
     deliveryAddress: deliveryAddressOf(quote),
     language: quote.language,
     currency: quote.currency,
@@ -69,6 +75,9 @@ function quoteOut(row: ListRow, { quote, lines, choices }: Detail, baseUrl: stri
     exemptionReason: quote.exemptionReason,
     taxDetails: quote.taxDetails,
     priceMode: quote.priceMode,
+    recurrence: quote.recurrence,
+    minTermMonths: quote.minTermMonths,
+    noticePeriod: quote.noticePeriod,
     tax: quote.tax,
     decidedAt: quote.decidedAt?.toISOString() ?? null,
     lines: lines.map(
@@ -83,11 +92,12 @@ function quoteOut(row: ListRow, { quote, lines, choices }: Detail, baseUrl: stri
         taxRate,
         net,
         kind,
-        arbeitskosten,
+        recurring,
         heading,
         textAfter,
         subtotalAfter,
         hidePrice,
+        ...kosten
       }) => ({
         position,
         description,
@@ -99,11 +109,13 @@ function quoteOut(row: ListRow, { quote, lines, choices }: Detail, baseUrl: stri
         taxRate,
         net,
         kind,
-        arbeitskosten,
+        recurring: recurring ?? false,
+        ...arbeitskostenFelder(kosten),
         heading,
         textAfter: textAfter ?? "",
         subtotalAfter,
         hidePrice,
+        confirmed: confirmed.get(position) ?? 0,
       }),
     ),
     choices,
@@ -116,7 +128,7 @@ function quoteOut(row: ListRow, { quote, lines, choices }: Detail, baseUrl: stri
 async function respondWith(id: string, request: ApiRequest, status = 200, headers: Record<string, string> = {}): Promise<ApiResult> {
   const [detail, [row]] = await Promise.all([getQuote(id), listQuotes(request.today, id)]);
   if (!detail || !row) return notFound(QUOTE_NOT_FOUND);
-  return ok(quoteOut(row, detail, request.baseUrl), status, headers);
+  return ok(quoteOut(row, detail, await confirmedQuantities(id), request.baseUrl), status, headers);
 }
 
 export async function listQuotesHandler(request: ApiRequest): Promise<ApiResult> {
@@ -137,22 +149,27 @@ export async function getQuoteHandler(request: ApiRequest): Promise<ApiResult> {
 
 /**
  * Neuer Entwurf mit den Vorgaben der Oberfläche: gültig ab dem Angebotsdatum so lange wie ein neues Angebot in Haben,
- * Standard-Textbausteine, Steuer des Kunden oder aus den Firmendaten, Sprache des Kunden; die Standardanhänge hängt createQuoteDraft an.
+ * Standard-Textbausteine, Steuer des Kunden oder aus den Firmendaten, Sprache, Bestellung und Vertrag des Kunden; die Standardanhänge hängt createQuoteDraft an.
  * Eine optionale externe Referenz macht Wiederholungen nach einem Verbindungsabbruch sicher.
  */
 export async function createQuoteHandler(request: ApiRequest): Promise<ApiResult> {
   const shape = validate(quoteDraftCreateSchema, request.body);
   if ("failure" in shape) return shape.failure;
   const { externalSource, externalId } = shape.data;
-  const reference = externalSource !== undefined && externalId !== undefined ? { externalSource, externalId } : undefined;
+  const reference = request.reference ?? (externalSource !== undefined && externalId !== undefined ? { externalSource, externalId } : undefined);
   const existing = reference && (await findQuoteIdByReference(reference));
   if (existing) return respondWith(existing, request, 200, { Location: `/api/v1/angebote/${existing}` });
   const problem = await contactProblem(shape.data.contactId);
   if (problem) return problem;
   const contact = shape.data.contactId ? (await getContact(shape.data.contactId))?.contact : undefined;
-  const defaults = await newQuoteDefaults(shape.data.issueDate ?? request.today);
+  const defaults = await newQuoteDefaults(shape.data.issueDate ?? request.today, contact?.letterheadProfileId);
   const steuer = await kundenSteuer(contact, request.body);
-  const merged = { ...defaults, ...(contact ? { language: contact.language } : {}), ...steuer, ...(request.body as Record<string, unknown>) };
+  const merged = {
+    ...defaults,
+    ...(contact ? { language: contact.language, ...kontaktReferenzen(contact) } : {}),
+    ...steuer,
+    ...(request.body as Record<string, unknown>),
+  };
   const input = validate(quoteDraftSchema, merged);
   if ("failure" in input) return input.failure;
   if (steuer) input.data.lines = mitFestemSatz(input.data.lines, input.data.taxTreatment);
@@ -179,9 +196,8 @@ const UI_ONLY_FIELDS = ["discount", "paymentPlan"];
 function validatePatched(merged: Record<string, unknown>) {
   const input = validate(quoteDraftSchema, merged);
   if (!("failure" in input)) return input;
-  const issues = (input.failure.body as { error: { issues?: Issue[] } }).error.issues ?? [];
-  const uiOnly = issues.filter((issue) => UI_ONLY_FIELDS.some((field) => issue.path === field || issue.path.startsWith(`${field}.`)));
-  if (uiOnly.length === 0 || uiOnly.length < issues.length) return input;
+  const uiOnly = issuesOnlyAt(input.failure, UI_ONLY_FIELDS);
+  if (!uiOnly) return input;
   const reasons = uiOnly.map((issue) => issue.message).join("; ");
   return {
     failure: fail("conflict", `Gesamtrabatt oder Zahlungsplan passen nicht zu den Positionen (${reasons}); sie lassen sich nur in Haben ändern.`, {
@@ -191,27 +207,37 @@ function validatePatched(merged: Record<string, unknown>) {
 }
 
 /** Ändert nur die genannten Felder eines Entwurfs; lines ersetzt alle Positionen, Gesamtrabatt und Zahlungsplan bleiben */
-export async function updateQuoteHandler(request: ApiRequest): Promise<ApiResult> {
+export const updateQuoteHandler = repeatWhenDraftChanged(updateQuote);
+
+async function updateQuote(request: ApiRequest): Promise<ApiResult | null> {
   const shape = validate(quoteDraftPatchSchema, request.body);
   if ("failure" in shape) return shape.failure;
-  const found = await getQuote(request.params.id!);
-  if (!found) return notFound(QUOTE_NOT_FOUND);
+  const { version, result: found } = await withDraftVersion("angebot", request.params.id!, () => getQuote(request.params.id!));
+  if (!found || !version) return notFound(QUOTE_NOT_FOUND);
   const { quote, lines } = found;
   if (quote.status !== "draft") return fail("conflict", LOCKED);
   const body = { ...(request.body as Record<string, unknown>) };
   // Zod nimmt die UUID auch in Großbuchstaben an, Postgres liefert sie klein; so ist derselbe Kunde kein Wechsel
   if (typeof body.contactId === "string") body.contactId = body.contactId.toLowerCase();
-  const merged = { ...quoteDraftInputOf(quote, lines), ...body };
+  const neuerKunde = "contactId" in body && body.contactId !== quote.contactId;
+  const vomKunden = neuerKunde ? await vorgabenNachKundenwechsel("angebot", quote, body.contactId as string | null) : {};
+  const merged = { ...quoteDraftInputOf(quote, lines), ...vomKunden, ...body };
   // Ein Ansprechpartner gehört zu genau einem Kunden (#424): Wechselt der Kunde, entfällt die Person, die jemand in Haben gewählt hat
   // Ebenso die Bankverbindung (#1887): Ohne Angabe gilt dann die Vorgabe des neuen Kunden (bankverbindungFuerEntwurf)
   // und das Markenprofil (#245, markenprofilFuerEntwurf)
-  if ("contactId" in body && body.contactId !== quote.contactId)
-    Object.assign(merged, { contactPersonId: null, bankverbindungId: undefined, letterheadProfileId: undefined });
+  if (neuerKunde) Object.assign(merged, { contactPersonId: null, bankverbindungId: undefined, letterheadProfileId: undefined });
+  // Die Antwort zum Privatkunden im EU-Ausland gilt dem bisherigen Kunden (#3656), wie bei Rechnungen
+  if (neuerKunde && !("taxDetails" in body)) merged.taxDetails = ohneEuKunde(quote.taxDetails);
   const input = validatePatched(merged);
   if ("failure" in input) return input.failure;
   const problem = await contactProblem(input.data.contactId);
   if (problem) return problem;
-  await updateQuoteDraft(request.actor, quote.id, input.data);
+  try {
+    await updateQuoteDraft(request.actor, quote.id, input.data, version);
+  } catch (error) {
+    if (await draftChangedSince("angebot", quote.id, version)) return null;
+    throw error;
+  }
   return respondWith(quote.id, request);
 }
 

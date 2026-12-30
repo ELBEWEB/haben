@@ -1,4 +1,4 @@
-import { kategorienMit, type ExpenseCategory } from "@haben/core";
+import { OWN_ACCOUNT_PARENTS } from "@haben/core";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
@@ -17,6 +17,7 @@ import {
   firmaErgaenzen,
   gestaltungUebernehmen,
   kontakteUebernehmen,
+  notizenUebernehmen,
   lockFooter,
   textbausteineUebernehmen,
   alteStandardEinleitungen,
@@ -39,7 +40,7 @@ export interface SettingsImportResult {
   articles: number;
   textBlocks: number;
   layouts: number;
-  /** Absender und Vorlagen der E-Mails: übernommen, oder nicht, weil der Versand hier noch nicht eingerichtet ist; null = keine in der Datei */
+  /** Absender, Vorlagen und Signatur der E-Mails: übernommen, oder nicht, weil der Versand hier noch nicht eingerichtet ist; null = keine in der Datei */
   mail: boolean | null;
 }
 
@@ -48,13 +49,14 @@ const frequencySchema = z.object({
   year: z.number().int().min(2000).max(2100),
   fromMonth: z.union([z.literal(1), z.literal(4), z.literal(7), z.literal(10)]),
   frequency: z.enum(["monatlich", "vierteljaehrlich", "keine"]),
+  zmJaehrlich: z.boolean().optional(),
 });
 
 const ownAccountSchema = z.object({
   kontenrahmen: z.enum(["SKR03", "SKR04"]),
   account: z.string(),
   name: z.string(),
-  parentCategory: z.enum(kategorienMit("eigenesKonto") as [ExpenseCategory, ...ExpenseCategory[]]),
+  parentCategory: z.enum(OWN_ACCOUNT_PARENTS),
   archivedAt: z.string().min(1).nullable(),
 });
 
@@ -116,7 +118,8 @@ async function uebernehmen(tx: Tx, actor: string, datei: SettingsFile, today: st
   await einheitenUebernehmen(tx, datei.units);
   await artikelUebernehmen(tx, datei.articles);
   await kontakteUebernehmen(tx, actor, datei.contacts, datei.contactPersons, profile);
-  await textbausteineUebernehmen(tx, datei.textBlocks, datei.version);
+  await notizenUebernehmen(tx, actor, datei.contactNotes);
+  await textbausteineUebernehmen(tx, datei.textBlocks, datei.version, profile);
   if (datei.company) await alteStandardEinleitungen(tx, datei.company);
   for (const raw of datei.ownAccounts) {
     const konto = geprueft(ownAccountSchema, raw, "Eigenes Konto");
@@ -125,7 +128,7 @@ async function uebernehmen(tx: Tx, actor: string, datei: SettingsFile, today: st
   await standardanhaengeUebernehmen(tx, datei.quoteDefaultAttachments);
   for (const raw of datei.customPages) {
     const seite = eigeneSeite(raw, datei.version);
-    await mitBezeichnung(`Eigene Seite „${seite.name}“`, () => insertCustomPage(tx, seite));
+    await mitBezeichnung(`Eigene Seite „${seite.name}“`, () => insertCustomPage(tx, seite, { vorhanden: true }));
   }
   if (datei.procedureDetails) await putProcedureDetails(tx, geprueft(procedureDetailsSchema, datei.procedureDetails, "Angaben zur Verfahrensdokumentation"));
   const mail = datei.mail ? await putMailTemplates(tx, geprueft(mailCommonSchema, datei.mail, "E-Mail")) : null;

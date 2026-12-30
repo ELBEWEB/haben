@@ -13,12 +13,15 @@ import type { UnitLabel } from "@haben/core";
 import { asc, eq } from "drizzle-orm";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
 import { type Company, loadCompany, loadLetterhead, standardTexte, withCustomLayout } from "../stammdaten/index.ts";
+import { orderLines } from "./quote-calculation.ts";
 import { withCurrentBuyer, withCurrentSeller } from "./invoice-document.ts";
 import { quoteChoices } from "./quote-choices.ts";
 import { documentDeliveryAddress } from "./delivery-address.ts";
 import { documentReferences, type ReferenceColumns } from "./order-references.ts";
+import type { SelectedQuantity } from "./confirmation-selection.ts";
 import { quoteDocumentFor } from "./quote-document.ts";
 import { today } from "../../today.ts";
+import { belegSaetze } from "./beleg-markenprofil.ts";
 import { angebotMitPlatzhaltern, mitVorlage } from "./beleg-platzhalter.ts";
 
 /**
@@ -57,14 +60,15 @@ function confirmationSeller(seller: Seller, company: Company): Seller {
  * der Auswahl des Kunden, auf Wunsch mit dem Zahlungsplan, Anschriften aus den aktuellen Stammdaten. Ohne Entwurf greift
  * der Standardtext beim Erzeugen (#1494), aber nur, wo das Angebot keinen eigenen Text hat
  */
-export async function confirmationQuoteDocument(q: Db | Tx, { quote, lines, choices }: AcceptedQuote, company: Company) {
-  const standard = await standardTexte("auftragsbestaetigung", q);
+export async function confirmationQuoteDocument(q: Db | Tx, { quote, lines, choices }: AcceptedQuote, company: Company, selection?: SelectedQuantity[]) {
+  const standard = await standardTexte("auftragsbestaetigung", quote.seller.profil?.id, q);
   const texte = mitVorlage(quote);
   const mitStandard = { intro: texte.intro || standard.kopf, note: texte.note || standard.fuss };
   const buyer = await withCurrentBuyer(q, quote.buyer, quote.contactId);
   return quoteDocumentFor({ ...quote, ...mitStandard }, lines, confirmationSeller(quote.seller, company), buyer, quote.number, {
     choices,
     withPlan: quote.paymentPlanInConfirmation,
+    selection,
   });
 }
 
@@ -72,10 +76,12 @@ export async function confirmationQuoteDocument(q: Db | Tx, { quote, lines, choi
 export async function confirmationPdf(quoteId: string) {
   const accepted = await acceptedQuote(quoteId);
   const { quote } = accepted;
+  if (orderLines(accepted.lines, accepted.choices).length === 0)
+    throw new OrderDocumentError("Keine einmalige Position gewählt; es gibt nichts zu bestätigen.");
   const company = await loadCompany();
   // Platzhalter mit den Werten der Bestätigung (gewählte Positionen), nicht mit denen des Angebots (#1334); unter der Summe
   // steht der eigene Satz der Bestätigung (confirmationText), nicht der Schlusssatz des Angebots (#1211)
-  const doc = angebotMitPlatzhaltern(await confirmationQuoteDocument(db, accepted, company), company);
+  const doc = angebotMitPlatzhaltern(await confirmationQuoteDocument(db, accepted, company), await belegSaetze(db, company, quote));
   // Wie beim Festschreiben (order-confirmations.ts): Das Angebot geht ohne die Nummern, die Bestätigung nicht (#3831)
   if (!doc.seller.steuernummer && !doc.seller.ustId) throw new OrderDocumentError("Firmendaten: Steuernummer oder USt-IdNr. fehlt.");
   const pdf = await withCustomLayout("auftragsbestaetigung", await loadLetterhead(db, quote.seller.profil?.id), (letterhead) =>
@@ -111,13 +117,13 @@ export interface DeliverySource {
     textAfter: string | null;
     subtotalAfter: boolean;
   }[];
-  /** Bestellnummer des Kunden und eigene Auftragsnummer; die Lieferscheinnummer nennt der Lieferschein nicht noch einmal */
+  /** Referenzen des Belegs; die Lieferscheinnummer nennt der Lieferschein nicht noch einmal */
   references: OrderReferences;
   /** Abweichende Lieferanschrift des Belegs (#913); null = die des Kunden */
   deliveryAddress: DeliveryAddress | null;
 }
 
-/** Bestellnummer und eigene Auftragsnummer; die Lieferscheinnummer nennt der Lieferschein nicht noch einmal */
+/** Referenzen für den Lieferschein: alle des Belegs, seine Lieferscheinnummer nennt er nicht noch einmal */
 export function orderReferencesOf(row: ReferenceColumns): OrderReferences {
   const { despatchAdvice: _despatchAdvice, ...references } = documentReferences(row).references ?? {};
   return references;

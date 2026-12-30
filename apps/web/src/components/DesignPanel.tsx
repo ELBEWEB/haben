@@ -13,8 +13,10 @@ import {
   type LetterheadDesign,
   type LetterheadDesignInput,
   type LogoPosition,
+  logoStellenHinweis,
   type LogoSize,
 } from "@haben/core";
+import { eigenesAlsWahl, useEigenesLayout } from "../lib/eigenes-layout.ts";
 import { fontFamilyOf, fontGroups, fontOfItem, isLetterheadFontChoice } from "../lib/letterhead-font.ts";
 import { useAction } from "../lib/use-action.ts";
 import { useLoadedState } from "../lib/use-loaded-state.ts";
@@ -29,6 +31,7 @@ import { NoticeBanner } from "./NoticeBanner.tsx";
 import { Segmented } from "./Segmented.tsx";
 import { LayoutOptionFields } from "./LayoutOptionFields.tsx";
 import { FieldGroup } from "./FieldGroup.tsx";
+import { RandFelder, useRaenderPruefung } from "./RandFelder.tsx";
 
 /** Ungespeicherte Änderungen an der Gestaltung: Die Vorschau zeigt sie sofort, gespeichert wird erst auf Zuruf */
 export function useDesignDraft(initial: LetterheadDesign = DEFAULT_DESIGN) {
@@ -95,6 +98,7 @@ const LOGO_POSITION_OPTIONS: { value: LogoPosition; label: string; name: string 
 const SWITCHES = [
   { key: "foldMarks", label: "Falz- und Lochmarken" },
   { key: "giroCode", label: "GiroCode" },
+  { key: "paymentLink", label: "Zahlungslink" },
   { key: "customerNumber", label: "Kundennummer" },
   { key: "itemNumber", label: "Artikelnummer", positions: true },
   { key: "vatColumn", label: "Spalte USt je Position", positions: true },
@@ -137,11 +141,11 @@ export function DesignOptionFields({
   positions?: boolean;
   /** Das Hochladen; deaktiviert es selbst, wenn layoutHint(hints, "logo") aus ist, der Hinweis steht hier */
   logoUpload: ReactNode;
-  /** Nur in den Einstellungen: Einstellungen, die ein zugeordnetes eigenes Layout nicht verwendet */
+  /** Einstellungen, die ein zugeordnetes eigenes Layout nicht verwendet; neben dem Blatt nur die Stellen des Logos */
   hints?: LayoutHints | undefined;
   /** Vorgaben des eingebauten Layouts, wo eines feststeht (Vorschau); nennt die Schrift bei „Wie im Layout“ */
   vorgaben?: LayoutVorgaben | undefined;
-  /** Stellen, die das eingebaute Layout erlaubt; die anderen sind aus */
+  /** Stellen, die das Layout der Vorschau erlaubt; die anderen sind aus */
   logoStellen?: readonly LogoPosition[] | undefined;
 }) {
   const hint = (option: string) => layoutHint(hints, option);
@@ -150,7 +154,8 @@ export function DesignOptionFields({
   onPreviewRef.current = onPreview;
   useEffect(() => () => onPreviewRef.current?.(null), []);
   const stellenAus = LOGO_POSITION_OPTIONS.map((option) => option.value).filter(
-    (stelle) => (stelle === "mitte" && hint("logoMitte")?.aus) || (logoStellen && !logoStellen.includes(stelle)),
+    (stelle) =>
+      (stelle === "mitte" && hint("logoMitte")?.aus) || hint("logoStellen")?.stellen?.includes(stelle) || (logoStellen && !logoStellen.includes(stelle)),
   );
   return (
     <>
@@ -200,7 +205,10 @@ export function DesignOptionFields({
               disabled={hint("logoPosition")?.aus}
               disabledValues={stellenAus}
               describedBy={
-                [layoutHintId("logoPosition", hint("logoPosition")), layoutHintId("logoMitte", hint("logoMitte"))].filter(Boolean).join(" ") || undefined
+                ["logoPosition", "logoMitte", "logoStellen"]
+                  .map((option) => layoutHintId(option, hint(option)))
+                  .filter(Boolean)
+                  .join(" ") || undefined
               }
             />
           </FieldGroup>
@@ -208,6 +216,7 @@ export function DesignOptionFields({
         <LayoutHintText option="logoSize" hint={hint("logoSize")} />
         <LayoutHintText option="logoPosition" hint={hint("logoPosition")} />
         <LayoutHintText option="logoMitte" hint={hint("logoMitte")} />
+        <LayoutHintText option="logoStellen" hint={hint("logoStellen")} />
       </section>
       <section>
         <h3>Auf dem Blatt</h3>
@@ -256,6 +265,7 @@ export function DesignPanel({
   vatRates,
   positions = true,
   logo,
+  background,
   onLogoChanged,
   layoutType,
 }: {
@@ -266,36 +276,72 @@ export function DesignPanel({
   /** Ohne Positionen (Mahnung) fehlen Artikelnummer und Spalte USt */
   positions?: boolean;
   logo: string | null;
+  /** SHA-256 des Briefpapiers; null = keins, dann fehlen seine Ränder */
+  background: string | null;
   onLogoChanged: (sha256: string | null) => void;
 }) {
   const save = useServerFn(saveLetterheadDesign);
   const profil = useMarkenprofil();
-  const { busy, notice, run } = useAction();
+  const { busy, notice, setNotice, run } = useAction();
+  const raender = useRaenderPruefung(draft.design, background);
 
-  const onSave = () =>
-    run(async () => {
+  const onSave = () => {
+    if (!raender.check()) return setNotice(null);
+    void run(async () => {
       const sent = draft.changes;
       await save({ data: { ...sent, profil } });
       draft.commit(sent);
     }, "Gespeichert. Gilt für alles, was ab jetzt erzeugt wird.");
+  };
 
   const ref = draft.design.layouts[layoutType];
-  const layout = ref.kind === "eingebaut" ? eingebautesLayout(ref.id) : undefined;
+  const eingebaut = ref.kind === "eingebaut" ? eingebautesLayout(ref.id) : undefined;
+  const { layout: eigenes, stand, nochmal } = useEigenesLayout(ref);
+  const titel = useRef<HTMLHeadingElement>(null);
+  const layout = eingebaut ?? eigenesAlsWahl(eigenes);
   const optionen = layout ? layoutOptionen(layout, draft.design.layoutOptions[layout.id]) : {};
-  const vorgaben = layout ? layoutVorgaben(layout, optionen) : undefined;
+  const vorgaben = eingebaut ? layoutVorgaben(eingebaut, optionen) : undefined;
+  const logoStellen = layout ? layoutLogo(layout, optionen) : undefined;
+  const stellenText = !eingebaut && layout && logoStellen ? logoStellenHinweis(layout.name, logoStellen) : null;
 
   return (
-    <aside className="design-panel" aria-label="Gestaltung">
+    <aside ref={raender.form} className="design-panel" aria-label="Gestaltung">
       <div className="design-panel-body">
         <section className="layout-options">
-          <h3>Layout: {layout ? layout.name : "eigenes"}</h3>
+          <h3 ref={titel} tabIndex={-1}>
+            Layout: {(eingebaut ?? eigenes)?.name ?? "eigenes"}
+          </h3>
           <p className="small muted">Ändern unter Einstellungen › Beleggestaltung</p>
-          {layout && <LayoutOptionFields layoutId={layout.id} design={draft.design} onChange={(layoutOptions) => draft.set({ layoutOptions })} />}
+          {stand === "laedt" && (
+            <p className="small muted" role="status">
+              Optionen des Layouts werden geladen …
+            </p>
+          )}
+          {stand === "gescheitert" && (
+            <>
+              <p className="small" role="alert">
+                Name und Optionen des Layouts ließen sich nicht laden.
+              </p>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  // Der Knopf verschwindet mit dem Klick (DESIGN.md: Der Fokus geht nicht verloren)
+                  titel.current?.focus();
+                  nochmal();
+                }}
+              >
+                Erneut versuchen
+              </button>
+            </>
+          )}
+          {layout && <LayoutOptionFields layout={layout} design={draft.design} onChange={(layoutOptions) => draft.set({ layoutOptions })} />}
         </section>
         <AccentField accent={draft.design.accent} fromLayout={draft.design.accentFromLayout} layoutAccent={vorgaben?.accent} onChange={draft.set} />
         <DesignOptionFields
           vorgaben={vorgaben}
-          logoStellen={layout ? layoutLogo(layout, optionen) : undefined}
+          logoStellen={logoStellen}
+          hints={stellenText ? { logoStellen: { aus: false, text: stellenText } } : undefined}
           design={draft.design}
           onChange={draft.set}
           onPreview={draft.setPreview}
@@ -303,6 +349,12 @@ export function DesignPanel({
           positions={positions}
           logoUpload={<LogoUpload sha256={logo} onChanged={onLogoChanged} />}
         />
+        {background && (
+          <section>
+            <h3>Briefpapier</h3>
+            <RandFelder design={draft.design} onChange={draft.set} error={raender.error} disabled={busy} art={layoutType} />
+          </section>
+        )}
       </div>
       <div className="design-panel-foot">
         <p className="small muted">
@@ -315,7 +367,7 @@ export function DesignPanel({
           <button type="button" className="btn" disabled={busy || !draft.dirty} onClick={draft.discard}>
             Verwerfen
           </button>
-          <button type="button" className="btn btn-primary" disabled={busy || !draft.dirty} onClick={() => void onSave()}>
+          <button type="button" className="btn btn-primary" disabled={busy || !draft.dirty} onClick={onSave}>
             Gestaltung speichern
           </button>
         </div>

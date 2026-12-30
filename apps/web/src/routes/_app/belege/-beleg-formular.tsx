@@ -17,10 +17,13 @@ import { type BelegFormApi, useBelegAktionen, useBelegFormApi } from "./-beleg-a
 import { AusleseHinweis } from "./-beleg-auslese-hinweis.tsx";
 import { steuerSaetze } from "./-beleg-wort.ts";
 import { Belegdaten } from "./-beleg-belegdaten.tsx";
+import { Bewirtung, BewirtungVorBuchen } from "./-beleg-bewirtung-abschnitt.tsx";
 import { VorlageHinweise, VorlagePositionen } from "./-beleg-vorlagegrundlage.tsx";
 import { Positionen } from "./-beleg-positionen-tabelle.tsx";
+import { ERechnungHinweis, eRechnungStufeAmBeleg } from "./-beleg-e-rechnung.tsx";
 import { SteuerSatzHinweis, steuerHinweiseAmBeleg } from "./-beleg-steuer-satz.tsx";
 import { type Aufgeklappt, SoWirdGebucht } from "./-beleg-so-wird-gebucht.tsx";
+import { umsatzText } from "./-beleg-umsatz.ts";
 import { Notiz, SteuerUndWaehrung } from "./-beleg-weitere-angaben.tsx";
 import type { Detail } from "./-beleg-vorschau.tsx";
 import { type DocumentFormState, useDocumentForm } from "./-beleg-zustand.ts";
@@ -52,6 +55,7 @@ export function DocumentForm({
   const satzSchluessel = steuerSaetze(f).join(",");
   useEffect(() => onSaetzeChange(satzSchluessel ? satzSchluessel.split(",").map(Number) : []), [satzSchluessel, onSaetzeChange]);
   const { readOnly, dirty, form, onSave } = f;
+  const { kleinunternehmer } = f.vorsteuerBeleg.company;
   const { issues } = data;
   const gleicheNummer = useGleicheNummer(data, f);
   const [ablegenGrund, setAblegenGrund] = useState("");
@@ -80,8 +84,9 @@ export function DocumentForm({
 
       {/* Passt die ausgewiesene Steuer nicht zu Netto × Satz (#2790): Hinweis, keine Sperre */}
       <SteuerSatzHinweis hinweise={steuerHinweiseAmBeleg(f, f.locked)} />
+      <ERechnungHinweis stufe={eRechnungStufeAmBeleg(f, data)} vorsteuer={!kleinunternehmer && !data.ohneVorsteuerabzug} nurLesen={f.readOnly} />
 
-      <Belegdaten f={f} data={data} />
+      <Belegdaten f={f} data={data} onZuordnen={aktionen.mitUmsatzBuchen} />
 
       {/* Vorlagegrundlagen: abgelegt ohne Positionen; in Vorlage der Abschlag laut Schreiben und die Positionen eingeklappt zum Korrigieren (#3298, #3386) */}
       {data.zustand === "abgelegt" || data.zustand === "in_vorlage" ? (
@@ -91,6 +96,7 @@ export function DocumentForm({
       ) : (
         <Positionen f={f} data={data} />
       )}
+      <Bewirtung f={f} data={data} inhaber={inhaber} />
       {/* Seltenes eingeklappt in einer Karte unter den Positionen, wie in Rechnung und Angebot (#355) */}
       <Accordion>
         <SteuerUndWaehrung f={f} data={data} />
@@ -120,12 +126,14 @@ export function DocumentForm({
           ...(f.belegBetrag === null
             ? []
             : [{ label: "Betrag", value: f.foreign ? `${formatDecimal(f.belegBetrag)} ${f.currencyCode}` : formatEuro(f.belegBetrag), strong: true }]),
+          ...(aktionen.umsatz ? [{ label: "Bankumsatz", value: umsatzText(aktionen.umsatz) }] : []),
         ]}
         // Gibt es noch einen offenen Beleg, ist „Buchen und weiter“ die Hauptaktion, „Buchen“ bleibt auf dem Beleg (#1975)
-        confirmLabel={aktionen.weiterMoeglich ? "Buchen und weiter" : "Buchen"}
+        confirmLabel={aktionen.umsatz ? "Buchen und zuordnen" : aktionen.weiterMoeglich ? "Buchen und weiter" : "Buchen"}
         // Ohne weiteren offenen Beleg meldet die Seite danach, dass alle geprüft sind
-        onConfirm={() => aktionen.bookNow(true)}
-        zweite={aktionen.weiterMoeglich ? { label: "Buchen", onConfirm: () => aktionen.bookNow(false) } : undefined}
+        // Mit Bankumsatz bleibt die Seite auf dem Beleg: Dort steht danach die Zahlung
+        onConfirm={() => aktionen.bookNow(!aktionen.umsatz)}
+        zweite={aktionen.weiterMoeglich && !aktionen.umsatz ? { label: "Buchen", onConfirm: () => aktionen.bookNow(false) } : undefined}
         onClose={() => aktionen.setConfirming(false)}
         gesperrt={aktionen.buchenGesperrt}
       >
@@ -134,7 +142,10 @@ export function DocumentForm({
             Der Umrechnungskurs für {kursMonatKurz(data.kursAusstehend)} fehlt in Haben. Der Beleg wartet. Sobald der Kurs da ist, versucht Haben ihn zu buchen.
           </p>
         ) : (
-          <p>Der Beleg wird gebucht und festgeschrieben. Danach ist er nicht mehr änderbar.</p>
+          <p>
+            Der Beleg wird gebucht und festgeschrieben{aktionen.umsatz && ", der Bankumsatz ihm zugeordnet"}. Danach ist der Beleg nicht mehr änderbar
+            {aktionen.umsatz && "; die Zuordnung hebst du im Bankabgleich wieder auf"}.
+          </p>
         )}
         {aktionen.gesellschafter && (
           <>
@@ -150,6 +161,7 @@ export function DocumentForm({
             es dieselbe Rechnung, stünde die Ausgabe nach dem Buchen doppelt in den Büchern, mit Vorsteuerabzug auch die Vorsteuer.
           </p>
         )}
+        <BewirtungVorBuchen f={f} />
         <UstIdVorBuchen open={aktionen.confirming} reverseCharge={f.reverseCharge} contactId={f.supplierContactId} ustId={f.supplierUstId} />
       </ConfirmDialog>
       <ConfirmDialog
@@ -233,7 +245,8 @@ function BelegHinweise({
 }) {
   const doc = data.document;
   // Erhaltene Gutschrift (#2584): Der Hinweis bietet die Übernahme als Ausgangsrechnung direkt an; nur der Inhaber handelt
-  const gutschrift = data.gutschrift && doc.status === "neu" && !doc.abgelegtAm && !data.inVorlage && doc.mimeType === "application/pdf";
+  const gutschrift =
+    data.gutschrift && doc.status === "neu" && !doc.abgelegtAm && !data.inVorlage && (doc.mimeType === "application/pdf" || doc.mimeType === "application/xml");
   return (
     <>
       {running && (
@@ -304,6 +317,7 @@ function BelegHinweise({
                 Im Journal: <BuchungLinks buchungen={data.buchungen} />.
               </>
             )}
+            {data.selfBillingNumber && " Schick das PDF dem Lieferanten, falls noch nicht geschehen: Erst dann gilt die Gutschrift als Rechnung."}
           </span>
         </div>
       )}

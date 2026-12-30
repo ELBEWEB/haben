@@ -5,15 +5,21 @@
 
 import { pickPlaceholders, type PlaceholderCatalog } from "./placeholders.ts";
 
-/** Anrede, wenn keine Person gewählt ist oder keine Anrede hinterlegt hat (#3129): neutral, nicht aus dem Namen abgeleitet */
+/** Anrede, wenn an der gewählten Person oder ohne Person am Kunden keine hinterlegt ist (#3129): neutral, nicht aus dem Namen abgeleitet */
 export const ANREDE_STANDARD = "Guten Tag";
 
+interface MitAnrede {
+  readonly name?: string;
+  readonly anrede?: string;
+}
+
 /**
- * Die Anrede für {anrede} (#3129): was an der Person am Beleg hinterlegt ist, sonst ANREDE_STANDARD. Der Name zählt nie;
+ * Die Anrede für {anrede} (#3129): was an der Person am Beleg hinterlegt ist, ohne gewählte Person am Kunden (#3847), sonst
+ * ANREDE_STANDARD. Eine Person ohne Anrede bekommt nicht die des Kunden, die kann jemand anderen meinen. Der Name zählt nie;
  * „Frau“ oder „Herr“ im Namen sagen nichts über die gewünschte Anrede. Editor und Server setzen denselben Wert ein.
  */
-export function anredeVon(ansprechpartner: { readonly name?: string; readonly anrede?: string } | null | undefined): string {
-  return ansprechpartner?.anrede?.trim() || ANREDE_STANDARD;
+export function anredeVon(ansprechpartner: MitAnrede | null | undefined, kunde?: MitAnrede | null): string {
+  return (ansprechpartner ?? kunde)?.anrede?.trim() || ANREDE_STANDARD;
 }
 
 /** Platzhalter für die Oberfläche (PlaceholderField), in der Reihenfolge der Anzeige */
@@ -26,6 +32,7 @@ export const BELEG_PLATZHALTER = {
   gueltig: { label: "Gültig bis", group: "Beleg", description: "nur im Angebot" },
   leistungszeitraum: { label: "Leistungszeitraum", group: "Beleg", description: "oder Leistungsdatum, leer ohne Angabe" },
   kunde: { label: "Name des Kunden", group: "Kunde und Firma" },
+  kundennummer: { label: "Kundennummer", group: "Kunde und Firma", description: "aus dem Beleg, leer ohne Angabe" },
   ansprechpartner: { label: "Ansprechpartner beim Kunden", group: "Kunde und Firma", description: "leer ohne gewählte Person" },
   anrede: {
     label: "Persönliche Anrede",
@@ -40,11 +47,16 @@ export const BELEG_PLATZHALTER = {
 
 export type BelegPlatzhalter = keyof typeof BELEG_PLATZHALTER;
 
-/** Mahnungen kennen im Belegtext nur den Ansprechpartner der Rechnung. */
-export const MAHNUNG_PLATZHALTER = { ansprechpartner: BELEG_PLATZHALTER.ansprechpartner } as const;
+/** Platzhalter für die Mahnung, mit Werten aus der festgeschriebenen Rechnung. */
+export const MAHNUNG_PLATZHALTER = {
+  ansprechpartner: BELEG_PLATZHALTER.ansprechpartner,
+  kundennummer: BELEG_PLATZHALTER.kundennummer,
+} as const;
 
-export function mahnText(text: string, ansprechpartner: string): string {
-  return text.replaceAll("{ansprechpartner}", () => ansprechpartner);
+type MahnPlatzhalter = keyof typeof MAHNUNG_PLATZHALTER;
+
+export function mahnText(text: string, werte: Record<MahnPlatzhalter, string>): string {
+  return text.replace(/\{(ansprechpartner|kundennummer)\}/g, (_treffer, name: MahnPlatzhalter) => werte[name]);
 }
 
 /** Was in einer Rechnung gilt: alles außer {gueltig}, das dort leer bliebe */
