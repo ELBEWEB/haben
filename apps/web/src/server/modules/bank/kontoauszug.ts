@@ -10,6 +10,7 @@ import { type FileProblem, MAX_DOCUMENT_SIZE } from "../../grenzen.ts";
 import { sha256Of, sniff, storeFile } from "../../storage.ts";
 import { today } from "../../today.ts";
 import { BankError } from "./bank-error.ts";
+import { type BankDatei, dateiPruefen } from "./datei-pruefen.ts";
 
 /*
  * Kontoauszug als Datei mit seinen Umsätzen (#2546): als Entwurf anlegen, ändern oder löschen, festschreiben und
@@ -120,7 +121,7 @@ export type AuszugEinlieferung = { status: "angelegt" | "vorhanden" | "anderes_k
 export async function auszugEinliefern(actor: string, input: AuszugAnlegenInput, file: AuszugDatei): Promise<AuszugEinlieferung> {
   const { transactionIds, ...data } = auszugAnlegenSchema.parse(input);
   if (data.periodTo > today()) throw new BankError("Der Zeitraum endet in der Zukunft.");
-  const datei = geprueft(file);
+  const datei = dateiPruefen(file, "Kontoauszug");
   return withActor(actor, async (tx) => {
     await kontoSperren(tx, data.bankAccountId);
     await lockFileUse(tx, datei.sha256);

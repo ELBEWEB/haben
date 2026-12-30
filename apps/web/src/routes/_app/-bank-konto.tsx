@@ -81,7 +81,7 @@ export function useDateiImport(data: Pick<Data, "accounts" | "allAccounts" | "ac
     /** Dateiauswahl für ein bestimmtes Konto, aus dem Menü seiner Karte oder dem Hinweis „Veraltet“ */
     oeffnenFuer: (kontoId: string) => {
       const konto = data.accounts.find((a) => a.id === kontoId);
-      const weg = konto?.purpose === "zahlungsdienstleister" && konto.provider ? dateiWeg(konto.provider) : null;
+      const weg = konto?.provider ? dateiWeg(konto.provider) : null;
       if (konto && weg) return setMitAnleitung({ id: konto.id, name: konto.name, weg });
       setZiel(kontoId);
       zielEingabe.current?.click();
@@ -120,7 +120,7 @@ export function useDateiImport(data: Pick<Data, "accounts" | "allAccounts" | "ac
     meldungen: (
       <ImportMeldungen
         messages={messages}
-        accounts={data.accounts.filter((a) => a.purpose !== "zahlungsdienstleister")}
+        accounts={data.accounts.filter((a) => !a.provider)}
         accountId={gewaehlt ?? ""}
         alleKonten={alleKonten}
         onKontoGewaehlt={kontoGewaehlt}
@@ -142,7 +142,7 @@ export function useDateiImport(data: Pick<Data, "accounts" | "allAccounts" | "ac
 export type DateiImport = ReturnType<typeof useDateiImport>;
 
 /**
- * Kopf der Seite Verbindungen: „Konten hinzufügen ▾“; Enable Banking und FinTS öffnet die Seite über
+ * Kopf der Seite Verbindungen: „Konten hinzufügen ▾“; Enable Banking, FinTS und Vivid öffnet die Seite über
  * onBankWeg, „Kontoauszüge als Datei“ und „Konto ohne Abruf anlegen“ hier das Formular „Konto hinzufügen“. Ein neues Konto
  * wird danach gewählt (onCreated)
  */
@@ -158,7 +158,7 @@ export function KontoVerbindenKopf({
   setDialog,
 }: {
   data: KopfDaten;
-  fintsZustand: Pick<FintsZustand, "offen" | "busy">;
+  fintsZustand: Pick<FintsZustand, "offen" | "busy" | "alleLaeuft">;
   onBankWeg: (weg: Exclude<BankWeg, "datei">) => void;
   onCreated: (id: string) => void;
   onMessage: (messages: ImportMessage[]) => void;

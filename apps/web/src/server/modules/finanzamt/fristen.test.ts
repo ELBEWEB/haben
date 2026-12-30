@@ -127,6 +127,31 @@ describe.skipIf(!testDatabaseUrl)("Fristen, Kalender-Abo und Erinnerungen per E-
     await sql`delete from vat_frequencies where year = 2025`;
   });
 
+  it("Gewerbesteuer im Einzelunternehmen: in Fristen, Kalender-Abo und E-Mail, abgestellt nirgends (#4380)", async () => {
+    await sql`update company set einkunftsart = 'gewerbe'`;
+    await mail.saveMailSettings(actor, {
+      host: "smtp.example.com",
+      port: 465,
+      secure: true,
+      username: "max",
+      password: "geheim",
+      fromAddress: "haben@example.com",
+      reminderTo: "max@example.com",
+      remindersEnabled: true,
+      reminderDays: [7],
+    });
+    const titel = "Gewerbesteuer-Vorauszahlung 4/2026";
+    const ics = async () => fristen.fristenToIcs(await fristen.listFristen("2026-11-09"), "https://haben.example");
+    expect((await fristen.listFristen("2026-11-09")).find((f) => f.titel === titel)).toMatchObject({ datum: "2026-11-16", status: "hinweis" });
+    expect(await ics()).toContain(titel);
+    await erinnerung.runDueFristenMails("2026-11-09", new Date("2026-11-09T07:00:00Z"));
+    expect(sent.at(-1)!.text).toContain(`16.11.2026 (in 7 Tagen): ${titel}`);
+
+    await taxpayer.saveTaxpayer(actor, { keineGewerbesteuerVorauszahlungen: true });
+    expect((await taxpayer.loadTaxpayer()).keineGewerbesteuerVorauszahlungen).toBe(true);
+    expect(await ics()).not.toContain("Gewerbesteuer-Vorauszahlung");
+  });
+
   it("speichert den Haken und lässt ihn beim Abwählen weg (#1240)", async () => {
     const person = { idnr: "65929970489", anrede: "Herrn" as const, vorname: "Max", name: "Muster", geburtsdatum: "1985-04-12" };
     await taxpayer.saveTaxpayer(actor, { a: person, keineVorauszahlungen: true });
@@ -179,7 +204,7 @@ describe.skipIf(!testDatabaseUrl)("Fristen, Kalender-Abo und Erinnerungen per E-
     expect(await frist()).toBe("erledigt");
   });
 
-  it("GmbH: Voranmeldungen, Umsatz-, Körperschaft- und Gewerbesteuererklärung und E-Bilanz, keine EÜR, Einkommensteuer oder Vorauszahlungen dafür", async () => {
+  it("GmbH: Voranmeldungen, Umsatz-, Körperschaft- und Gewerbesteuererklärung und E-Bilanz, Vorauszahlungen zur Körperschaft- und Gewerbesteuer, keine EÜR oder Einkommensteuer", async () => {
     await alsKapitalgesellschaft("gmbh");
     const list = await fristen.listFristen("2026-10-03");
     const ids = list.map((f) => f.id);
@@ -189,6 +214,9 @@ describe.skipIf(!testDatabaseUrl)("Fristen, Kalender-Abo und Erinnerungen per E-
     expect(ids).toContain("gewst-2026");
     expect(list.find((f) => f.id === "ebilanz-2026")).toMatchObject({ titel: "E-Bilanz 2026", link: "/abschluss/2026", status: "offen" });
     expect(ids.filter((id) => /^(euer|est|vz)-/.test(id))).toEqual([]);
+    expect(list.filter((f) => f.art === "vorauszahlung").map((f) => f.titel)).toEqual(
+      expect.arrayContaining(["Körperschaftsteuer-Vorauszahlung 4/2026", "Gewerbesteuer-Vorauszahlung 4/2026"]),
+    );
   });
 
   it.each([
@@ -212,6 +240,71 @@ describe.skipIf(!testDatabaseUrl)("Fristen, Kalender-Abo und Erinnerungen per E-
       expect(await stand("ebilanz-2026")).toBe("offen");
     },
   );
+
+  it.each([
+    ["gmbh", "SKR03"],
+    ["ug", "SKR04"],
+  ] as const)(
+    "%s, %s: Die Hinterlegung steht in Fristen, Übersicht, Kalender-Abo und E-Mail, bis sie vermerkt ist (#4378)",
+    async (rechtsform, kontenrahmen) => {
+      await alsKapitalgesellschaft(rechtsform, kontenrahmen);
+      await mail.saveMailSettings(actor, {
+        host: "smtp.example.com",
+        port: 465,
+        secure: true,
+        username: "max",
+        password: "geheim",
+        fromAddress: "haben@example.com",
+        reminderTo: "max@example.com",
+        remindersEnabled: true,
+        reminderDays: [7],
+      });
+      const frist = async (heute: string) => (await fristen.listFristen(heute)).find((f) => f.id === "hinterlegung-2026");
+      const ics = async (heute: string) => fristen.fristenToIcs(await fristen.listFristen(heute), "https://haben.example");
+      const ueberfaellig = async () => (await fristen.ueberfaelligeFristen("2028-01-03", { year: 2027, month: 12 })).map((f) => f.id);
+
+      expect(await frist("2026-12-30")).toBeUndefined(); // Das Geschäftsjahr läuft noch
+      expect(await frist("2027-12-24")).toMatchObject({
+        art: "hinterlegung",
+        datum: "2027-12-31",
+        status: "offen",
+        link: "/abschluss/2026#hinterlegung-heading",
+      });
+      expect(await ics("2027-12-24")).toContain("UID:hinterlegung-2026@haben");
+      expect(await ueberfaellig()).toContain("hinterlegung-2026");
+      await erinnerung.runDueFristenMails("2027-12-24", new Date("2027-12-24T07:00:00Z"));
+      expect(sent.at(-1)!.text).toContain("31.12.2027 (in 7 Tagen): Hinterlegung des Jahresabschlusses 2026");
+      // Eine Frist des HGB, keine Steuerfrist
+      expect(sent.at(-1)!.subject).toMatch(/^\d+ Fristen stehen an$/);
+
+      await sql`insert into abschluss_vermerke (year, art, datum) values (2026, 'hinterlegung', '2027-12-28')`;
+      expect((await frist("2027-12-29"))?.status).toBe("erledigt");
+      expect(await ics("2027-12-29")).not.toContain("UID:hinterlegung-2026@haben");
+      expect(await ueberfaellig()).not.toContain("hinterlegung-2026");
+    },
+  );
+
+  // Erste geltende Buchung ist der 15.07.2026; Eröffnung zum 01.01.2025 und Gegenbuchung zählen nicht (#3892)
+  it("stornierte Eröffnung: Voranmeldungen, Sondervorauszahlung, Jahreserklärungen und E-Bilanz erst ab der ersten übrigen Buchung (GmbH)", async () => {
+    await alsKapitalgesellschaft("gmbh");
+    await sql`insert into vat_extensions (year, active) values (2025, true), (2026, true), (2027, true)`;
+    const eroeffnung = (reverses: string | null) =>
+      sql.begin(async (tx) => {
+        const [e] = await tx<{ id: string }[]>`insert into journal_entries (date, description, source_type, source_id, kontenrahmen, reverses_id)
+          values ('2025-01-01', 'Eröffnung', 'eroeffnung', gen_random_uuid(), 'SKR03', ${reverses}) returning id`;
+        const betrag = reverses ? [0, 100] : [100, 0];
+        await tx`insert into journal_lines (entry_id, account, debit, credit) values (${e!.id}, '1200', ${betrag[0]!}, ${betrag[1]!}),
+          (${e!.id}, '9000', ${betrag[1]!}, ${betrag[0]!})`;
+        await tx`update journal_entries set locked_at = now() where id = ${e!.id}`;
+        return e!.id;
+      });
+    await eroeffnung(await eroeffnung(null));
+    const ids = (await fristen.listFristen("2026-10-03")).map((f) => f.id);
+    const jahre = (form: string) => ids.filter((id) => id.startsWith(`${form}-`)).sort();
+    expect(jahre("ustva")[0]).toBe("ustva-2026-07");
+    for (const form of ["ust", "kst", "gewst", "ebilanz"]) expect(jahre(form)).toEqual([`${form}-2026`]);
+    expect(jahre("svz")).toEqual(["svz-2027"]);
+  });
 
   it("überfällig für die Übersicht: wie auf der Seite Fristen, ohne die Voranmeldung des Zeitraums, Einsprüche und das Zertifikat (#2103)", async () => {
     await sql`insert into elster_certificates (filename, ciphertext, valid_until) values ('max.pfx', ${crypto.encrypt(new Uint8Array([1]))}, '2026-11-01')`;
@@ -395,9 +488,11 @@ describe.skipIf(!testDatabaseUrl)("Fristen, Kalender-Abo und Erinnerungen per E-
     };
     await expect(mail.saveMailSettings(actor, base)).rejects.toThrow(/Passwort fehlt/);
     await mail.saveMailSettings(actor, { ...base, password: "geheim" });
-    await mail.saveMailSettings(actor, { ...base, port: 2525 });
-    const [row] = await sql`select port, ciphertext from mail_settings`;
-    expect(row!.port).toBe(2525);
+    // An einen anderen Server geht das gespeicherte Passwort nicht
+    await expect(mail.saveMailSettings(actor, { ...base, port: 2525 })).rejects.toThrow(/Passwort neu eingeben/);
+    await mail.saveMailSettings(actor, { ...base, fromAddress: "c@example.com" });
+    const [row] = await sql`select port, from_address, ciphertext from mail_settings`;
+    expect(row).toMatchObject({ port: 587, from_address: "c@example.com" });
     expect(new TextDecoder().decode(crypto.decrypt(row!.ciphertext))).toBe("geheim");
     expect(await mail.sendTestMail(actor)).toEqual({ ok: true, error: null, sentFolderError: null });
     expect(sent.at(-1)).toMatchObject({ to: "b@example.com", subject: "Haben: Test-Mail" });

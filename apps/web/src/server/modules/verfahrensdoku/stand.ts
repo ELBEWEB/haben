@@ -42,7 +42,11 @@ export interface InstanzStand {
     orderConfirmationCounterRunning: boolean;
     deliveryNoteCounterRunning: boolean;
     invoiceCounterRunning: boolean;
+    invoiceCounterMonthly: boolean;
     quoteCounterRunning: boolean;
+    quoteCounterMonthly: boolean;
+    orderConfirmationCounterMonthly: boolean;
+    deliveryNoteCounterMonthly: boolean;
     invoiceCounterPerCustomer: boolean;
     quoteCounterPerCustomer: boolean;
     customerNumberFormat: string;
@@ -61,12 +65,22 @@ export interface InstanzStand {
   siegelUmstellung: { am: Date; anzahl: number } | null;
   pruefwertMail: string | null;
   postfach: { username: string; host: string; folder: string; outboundFolder: string | null } | null;
-  /** Ablage festgeschriebener Rechnungen im Archiv: nur der Ursprung der Adresse, Pfad und Anfrage können Kennungen tragen */
-  ablage: { origin: string; since: Date } | null;
+  /** Ablage festgeschriebener Rechnungen und auf Wunsch der Eingangsdokumente im Archiv: nur der Ursprung der Adresse, Pfad und Anfrage können Kennungen tragen */
+  ablage: { origin: string; since: Date; eingangSeit: Date | null } | null;
   elster: { validUntil: string | null } | null;
   voranmeldungenGesendet: number;
-  /** Ohne Klick: Zahlungseingänge (autoAllocationEnabled) und PayPal-Gebühren (autoFeeBookingEnabled), außer am stillgelegten Konto */
-  bankkonten: { name: string; purpose: string; autoAllocationEnabled: boolean; autoFeeBookingEnabled: boolean; closedOn: string | null }[];
+  /**
+   * Ohne Klick, außer am stillgelegten Konto: Zahlungseingänge und Rücklastschriften (autoAllocationEnabled), Umbuchungen
+   * (autoTransferEnabled) und PayPal-Gebühren (autoFeeBookingEnabled)
+   */
+  bankkonten: {
+    name: string;
+    purpose: string;
+    autoAllocationEnabled: boolean;
+    autoTransferEnabled: boolean;
+    autoFeeBookingEnabled: boolean;
+    closedOn: string | null;
+  }[];
   /** Kassenbuch (#3363), null ohne Zeilen; uebernommen: mit Zeilen aus einem Umzug, deren Erfassung der Tag der Übernahme ist */
   kasse: { uebernommen: boolean } | null;
   bankabruf: { aspspName: string; status: string; validUntil: Date | null; lastSyncAt: Date | null }[];
@@ -97,7 +111,11 @@ async function company(): Promise<InstanzStand["company"]> {
       orderConfirmationCounterRunning: c.orderConfirmationCounterRunning,
       deliveryNoteCounterRunning: c.deliveryNoteCounterRunning,
       invoiceCounterRunning: c.invoiceCounterRunning,
+      invoiceCounterMonthly: c.invoiceCounterMonthly,
       quoteCounterRunning: c.quoteCounterRunning,
+      quoteCounterMonthly: c.quoteCounterMonthly,
+      orderConfirmationCounterMonthly: c.orderConfirmationCounterMonthly,
+      deliveryNoteCounterMonthly: c.deliveryNoteCounterMonthly,
       invoiceCounterPerCustomer: c.invoiceCounterPerCustomer,
       quoteCounterPerCustomer: c.quoteCounterPerCustomer,
       customerNumberFormat: c.customerNumberFormat,
@@ -142,10 +160,10 @@ async function postfach() {
 async function ablage() {
   const a = schema.archiveTarget;
   const [row] = await db
-    .select({ url: a.url, since: a.since })
+    .select({ url: a.url, since: a.since, incoming: a.incoming, incomingSince: a.incomingSince })
     .from(a)
     .where(and(eq(a.id, 1), eq(a.enabled, true)));
-  return row ? { origin: new URL(row.url).origin, since: row.since } : null;
+  return row ? { origin: new URL(row.url).origin, since: row.since, eingangSeit: row.incoming ? row.incomingSince : null } : null;
 }
 
 async function elster() {
@@ -166,6 +184,7 @@ async function bankkonten() {
       name: a.name,
       purpose: a.purpose,
       autoAllocationEnabled: a.autoAllocationEnabled,
+      autoTransferEnabled: a.autoTransferEnabled,
       autoFeeBookingEnabled: a.autoFeeBookingEnabled,
       closedOn: a.closedOn,
     })
@@ -178,6 +197,9 @@ async function kasse(): Promise<InstanzStand["kasse"]> {
   const [row] = await db.select({ uebernommen: sql<boolean | null>`bool_or(${schema.cashEntries.kind} = 'import')` }).from(schema.cashEntries);
   return row?.uebernommen == null ? null : { uebernommen: row.uebernommen };
 }
+
+/** Ob das Kassenbuch Zeilen hat; erst dann fragt das Formular nach der Kassenführung (#3378) */
+export const hatKassenbuch = async (): Promise<boolean> => (await kasse()) !== null;
 
 async function bankabruf() {
   const c = schema.bankConnections;

@@ -1,39 +1,38 @@
 import { useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useId, useState, type FormEvent } from "react";
-import { defaultFetchFrom, fetchFromForConnect } from "../lib/bank-connect.ts";
+import { defaultFetchFrom, fetchFromFields, storedFetchFrom } from "../lib/bank-connect.ts";
 import { errorMessage, formatDate } from "../lib/format.ts";
 import { useSubmitCheck } from "../lib/use-submit-check.ts";
-import type { getBankOverview } from "../server/functions/bank.ts";
 import { connectFints, disconnectFints, syncFints } from "../server/functions/fints.ts";
 import { useHeute } from "../lib/heute.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import { DatumFeld } from "./DatumFeld.tsx";
 import { Field } from "./Field.tsx";
 import { type Offen, type Schritt, SchrittForm, useAntwort } from "./FintsSchritt.tsx";
-import { NewTabLink } from "./NewTabLink.tsx";
+import { type Fints, FintsBankfelder, useFintsZugang, type Verbindung } from "./FintsBankfelder.tsx";
+import { type Meldung, MeldungsListe, mitFokus, useMeldungen } from "./MeldungsListe.tsx";
 
 /*
  * Kontoabruf über FinTS (#654) auf der Bankseite: Verbinden mit Bankleitzahl, FinTS-Adresse, Anmeldename und PIN,
  * dann die Schritte aus FintsSchritt.tsx, die Verbindungen mit „Jetzt abrufen“, „Zugang ändern“ und „Trennen“.
  */
 
-type Fints = Awaited<ReturnType<typeof getBankOverview>>["fints"];
-type Verbindung = Fints["connections"][number];
-type Meldung = { tone: "ok" | "danger" | "info"; text: string };
 /** Offener Schritt der Bank beim Verbinden („neu“) oder an der Zeile einer Verbindung (ihre ID); die Bankseite führt ihn */
 export type FintsOffen = { fuer: string; schritt: Offen } | null;
 
 /**
  * Was die Bankseite für FinTS führt, damit der Dialog „Wie verbinden?“ es kennt (#1951): Formular „Über FinTS verbinden“ offen
  * (verbinden) samt Vorlage von „Zugang ändern“, offener Schritt der Bank und die Zeile mit laufender Anfrage (busy: ihre ID
- * beim Abruf, `x-<ID>` beim Trennen). Zugeklappt und mit neuVerbinden („Bank hinzufügen › FinTS“) gilt keine Vorlage mehr
+ * beim Abruf, `x-<ID>` beim Trennen). Zugeklappt und mit neuVerbinden („Bank hinzufügen › FinTS“) gilt keine Vorlage mehr.
+ * alleLaeuft gilt für den ganzen Durchgang von „Alle abrufen“, auch solange er noch nicht bei FinTS ist (#3863)
  */
 export function useFintsZustand() {
   const [verbinden, setFormular] = useState(false);
   const [vorlage, setVorlage] = useState<Verbindung | null>(null);
   const [offen, setOffen] = useState<FintsOffen>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [alleLaeuft, setAlleLaeuft] = useState(false);
   const setVerbinden = (v: boolean) => {
     if (!v) setVorlage(null);
     setFormular(v);
@@ -42,35 +41,40 @@ export function useFintsZustand() {
     setVorlage(null);
     setFormular(true);
   };
-  return { verbinden, setVerbinden, vorlage, setVorlage, neuVerbinden, offen, setOffen, busy, setBusy };
+  return { verbinden, setVerbinden, vorlage, setVorlage, neuVerbinden, offen, setOffen, busy, setBusy, alleLaeuft, setAlleLaeuft };
 }
 export type FintsZustand = ReturnType<typeof useFintsZustand>;
 
-export const FINTS_ANLEITUNG = "https://github.com/Speicherstadt/haben/blob/main/docs/installation-anbindungen.md#kontoabruf-über-fints";
+export { FINTS_ANLEITUNG } from "./FintsBankfelder.tsx";
 
 /** Name mit den letzten vier Ziffern der IBAN; neue Konten tragen sie schon im Namen („Testbank Girokonto …2051“) */
 const kontoName = (a: { name: string; iban: string }) => (a.name.endsWith(a.iban.slice(-4)) ? a.name : `${a.name} …${a.iban.slice(-4)}`);
 
 /**
- * Name einer Verbindung im Grund gesperrter Knöpfe. Heißt eine andere Bank genauso, etwa bei zwei Zugängen zur selben
+ * Name einer Verbindung im Grund gesperrter Knöpfe und in Meldungen. Heißt eine andere Bank genauso, etwa bei zwei Zugängen zur selben
  * Bank, mit der Endung der IBAN ihres ersten Kontos, wie sie an der Zeile steht: „Testbank …2051“ (#1677)
  */
-function nameImGrund(c: Verbindung, connections: readonly Verbindung[]): string {
+function eindeutigerName(c: Verbindung, connections: readonly Verbindung[]): string {
   const konto = c.accounts[0];
   const gleich = connections.some((d) => d.id !== c.id && d.bankName === c.bankName);
   return gleich && konto ? `${c.bankName} …${konto.iban.slice(-4)}` : c.bankName;
 }
 
 /**
- * Worauf die Knöpfe für FinTS warten, solange an der Zeile einer Verbindung ein Schritt der Bank offen ist oder ein Abruf
- * läuft: das Satzende nach „sobald“, sonst null. Die Zeile ausser zählt nicht mit; an ihr steht der Schritt direkt
- * darunter, und ihr Knopf zeigt „Rufe ab …“ (#1662)
+ * Worauf die Knöpfe für FinTS warten, solange „Alle abrufen“ oder an der Zeile einer Verbindung ein Abruf läuft oder dort ein
+ * Schritt der Bank offen ist: das Satzende nach „sobald“, sonst null. Die Zeile ausser zählt nicht mit; an ihr steht der
+ * Schritt direkt darunter, und ihr Knopf zeigt „Rufe ab …“ (#1662)
  */
-export function wartetAuf(connections: readonly Verbindung[], { offen, busy }: Pick<FintsZustand, "offen" | "busy">, ausser?: string): string | null {
+export function wartetAuf(
+  connections: readonly Verbindung[],
+  { offen, busy, alleLaeuft }: Pick<FintsZustand, "offen" | "busy" | "alleLaeuft">,
+  ausser?: string,
+): string | null {
+  if (alleLaeuft) return "„Alle abrufen“ fertig ist";
   const schritt = connections.find((c) => c.id === offen?.fuer && c.id !== ausser);
-  if (schritt) return `die Freigabe für ${nameImGrund(schritt, connections)} gesendet oder abgebrochen ist`;
+  if (schritt) return `die Freigabe für ${eindeutigerName(schritt, connections)} gesendet oder abgebrochen ist`;
   const abruf = connections.find((c) => c.id === busy && c.id !== ausser);
-  return abruf ? `der Abruf für ${nameImGrund(abruf, connections)} fertig ist` : null;
+  return abruf ? `der Abruf für ${eindeutigerName(abruf, connections)} fertig ist` : null;
 }
 
 /**
@@ -79,7 +83,7 @@ export function wartetAuf(connections: readonly Verbindung[], { offen, busy }: P
  */
 function trenntAndere(connections: readonly Verbindung[], busy: string | null, ausser: string): string | null {
   const c = connections.find((d) => busy === `x-${d.id}` && d.id !== ausser);
-  return c ? `die Verbindung zu ${nameImGrund(c, connections)} getrennt ist` : null;
+  return c ? `die Verbindung zu ${eindeutigerName(c, connections)} getrennt ist` : null;
 }
 
 /** Gesperrte Knöpfe einer Zeile, „Trennen“ nur mit trennen; ohne FINTS_PRODUKT_ID nur „Trennen“ */
@@ -90,6 +94,8 @@ function sperrSatz(namen: string[], sobald: string): string {
   return `${liste} ${namen.length > 1 ? "gehen" : "geht"} wieder, sobald ${sobald}.`;
 }
 
+type Sperre = Pick<FintsZustand, "verbinden" | "offen" | "busy" | "alleLaeuft">;
+
 /**
  * Grund an einer Zeile mit gesperrten Knöpfen, mit trennen, wenn er auch „Trennen“ nennt. Solange oben „Über FinTS
  * verbinden“ offen ist, stünde ein Schritt der Bank an der Zeile sonst neben dem Formular, und dessen Schritt ersetzte ihn,
@@ -98,7 +104,7 @@ function sperrSatz(namen: string[], sobald: string): string {
  * deren Abruf antwortet (#1662). Während „Trennen“ an einer anderen Zeile sind alle Knöpfe kurz gesperrt (#1677); bei
  * offenem Formular nennt ein zweiter Satz dann „Trennen“
  */
-export function zeilenGrund(c: Verbindung, connections: readonly Verbindung[], z: Pick<FintsZustand, "verbinden" | "offen" | "busy">, configured = true) {
+export function zeilenGrund(c: Verbindung, connections: readonly Verbindung[], z: Sperre, configured = true) {
   const getrennt = trenntAndere(connections, z.busy, c.id);
   if (z.verbinden) {
     const schritt = z.offen?.fuer === "neu";
@@ -108,6 +114,23 @@ export function zeilenGrund(c: Verbindung, connections: readonly Verbindung[], z
   }
   const sobald = wartetAuf(connections, z, c.id) ?? getrennt;
   return sobald ? { text: sperrSatz(knoepfe(true, configured), sobald), trennen: true } : null;
+}
+
+/**
+ * Grund am gesperrten „Alle abrufen“ (#3863): Hielte es an der Freigabe einer Bank an, ersetzte sie das offene Formular oder
+ * den offenen Schritt. Solange nur ein Abruf läuft, ist es wie jeder laufende Knopf ohne Satz gesperrt
+ */
+export function alleGrund(connections: readonly Verbindung[], { verbinden, offen }: Sperre): string | null {
+  const sobald = verbinden ? "das Verbinden über FinTS fertig oder abgebrochen ist" : wartetAuf(connections, { offen, busy: null, alleLaeuft: false });
+  return sobald && sperrSatz(["Alle abrufen"], sobald);
+}
+
+/** Banken, die nach „Alle abrufen“ noch fehlen (#3863); nach abgelehntem Zugang („fehler“) könnte noch ein Versuch ihn sperren */
+export function nichtAbgerufen(ids: readonly string[], connections: readonly Verbindung[]): string | null {
+  const fehlen = connections.filter((c) => ids.includes(c.id) && c.status !== "fehler" && c.accounts.some((a) => !a.ohneAbruf));
+  if (fehlen.length === 0) return null;
+  const namen = new Intl.ListFormat("de").format(fehlen.map((c) => eindeutigerName(c, connections)));
+  return `${namen} noch nicht abgerufen. Hole sie mit „Jetzt abrufen“.`;
 }
 
 const meldungenAus = (s: Extract<Schritt, { art: "fertig" }>): Meldung[] => [
@@ -120,12 +143,11 @@ function VerbindenForm({ vorlage, onSchritt, onAbbrechen }: { vorlage: Verbindun
   const connect = useServerFn(connectFints);
   const antwort = useAntwort(onSchritt);
   const today = useHeute();
-  const [blz, setBlz] = useState(vorlage?.bankCode ?? "");
-  const [url, setUrl] = useState(vorlage?.url ?? "");
-  const [benutzer, setBenutzer] = useState(vorlage?.login ?? "");
-  const [kundenId, setKundenId] = useState(vorlage?.customerId ?? "");
-  const [pin, setPin] = useState("");
-  const [fetchFrom, setFetchFrom] = useState(defaultFetchFrom(today));
+  const { bank, zielAendern, zugang, eintragen } = useFintsZugang(vorlage);
+  const { benutzer, kundenId, pin } = zugang;
+  const { blz, url } = bank;
+  const [storedFrom] = useState(vorlage && storedFetchFrom(vorlage.accounts, today));
+  const [fetchFrom, setFetchFrom] = useState(storedFrom ?? defaultFetchFrom(today));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const {
@@ -152,7 +174,7 @@ function VerbindenForm({ vorlage, onSchritt, onAbbrechen }: { vorlage: Verbindun
         benutzer,
         kundenId: kundenId.trim() || undefined,
         pin,
-        fetchFrom: fetchFromForConnect(fetchFrom, today),
+        ...fetchFromFields(fetchFrom, storedFrom, today),
       };
       await antwort(await connect({ data }));
     } catch (e) {
@@ -163,34 +185,32 @@ function VerbindenForm({ vorlage, onSchritt, onAbbrechen }: { vorlage: Verbindun
   }
 
   return (
-    <form ref={form} onSubmit={onSubmit} className="stack" style={{ gap: 12, maxWidth: 560 }} aria-label="Über FinTS verbinden" noValidate>
-      <Field label="Bankleitzahl" error={fehler("blz")} hint="Acht Ziffern; in deiner IBAN die Stellen 5 bis 12.">
-        {(control) => <input {...control} value={blz} onChange={(e) => setBlz(e.target.value)} inputMode="numeric" required autoFocus />}
-      </Field>
-      <Field
-        label="FinTS-Adresse der Bank"
-        error={fehler("url")}
-        hint={
-          <>
-            Steht bei deiner Bank unter HBCI oder FinTS, etwa für Banking-Programme. <NewTabLink href={FINTS_ANLEITUNG}>Anleitung</NewTabLink>
-          </>
-        }
-      >
-        {(control) => <input {...control} type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://" required spellCheck={false} />}
-      </Field>
+    <form
+      ref={form}
+      onSubmit={onSubmit}
+      className="stack fints-zugang"
+      style={{ gap: 12, maxWidth: 560 }}
+      aria-label="Über FinTS verbinden"
+      autoCapitalize="off"
+      spellCheck={false}
+      noValidate
+    >
+      <FintsBankfelder bank={bank} zugangGeleert={zugang.geleert} onChange={zielAendern} fehler={fehler} busy={busy} />
       <Field label="Anmeldename" error={fehler("benutzer")} hint="Wie im Online-Banking, auch Benutzerkennung, Legitimations-ID oder Zugangsnummer.">
-        {(control) => <input {...control} value={benutzer} onChange={(e) => setBenutzer(e.target.value)} autoComplete="off" required spellCheck={false} />}
+        {(control) => (
+          <input {...control} value={benutzer} onChange={(e) => eintragen("benutzer", e.target.value)} autoComplete="off" required spellCheck={false} />
+        )}
       </Field>
       <Field label="Kunden-ID (optional)" hint="Nur, wenn deine Bank sie getrennt vom Anmeldenamen nennt.">
-        {(control) => <input {...control} value={kundenId} onChange={(e) => setKundenId(e.target.value)} autoComplete="off" spellCheck={false} />}
+        {(control) => <input {...control} value={kundenId} onChange={(e) => eintragen("kundenId", e.target.value)} autoComplete="off" spellCheck={false} />}
       </Field>
       <Field label="PIN" error={fehler("pin")} hint="Haben speichert die PIN verschlüsselt, damit der tägliche Abruf ohne dich läuft.">
-        {(control) => <input {...control} type="password" value={pin} onChange={(e) => setPin(e.target.value)} autoComplete="off" required />}
+        {(control) => <input {...control} type="password" value={pin} onChange={(e) => eintragen("pin", e.target.value)} autoComplete="off" required />}
       </Field>
       <Field
         label="Umsätze abrufen ab"
         error={fehler("fetchFrom")}
-        hint="Gilt für Konten, die Haben noch nicht abruft, auch für ein wieder angehaktes. Mit der Vorgabe holt Haben ab Jahresbeginn oder schließt an Umsätze an, die schon da sind."
+        hint="Gilt für Konten, die Haben noch nicht abruft, auch für ein wieder angehaktes. Lässt du den Tag stehen, schließt Haben an Umsätze an, die schon da sind."
       >
         {(control) => <DatumFeld {...control} value={fetchFrom} max={today} onChange={setFetchFrom} />}
       </Field>
@@ -233,22 +253,28 @@ function TrennenDialog({ verbindung, onTrennen, onClose }: { verbindung: Verbind
  * den Hook einmal auf und stellt `bereich` dorthin, wo Schritte und Meldungen erscheinen sollen.
  */
 export function useFintsAbruf(fints: Fints, z: FintsZustand) {
-  const { verbinden, setVerbinden, vorlage, setVorlage, offen, setOffen, busy, setBusy } = z;
+  const { verbinden, setVerbinden, vorlage, setVorlage, offen, setOffen, busy, setBusy, alleLaeuft } = z;
   const router = useRouter();
   const sync = useServerFn(syncFints);
   const disconnect = useServerFn(disconnectFints);
   const grundId = useId();
-  const [meldungen, setMeldungen] = useState<Meldung[]>([]);
+  const mitBank = (id: string, text: string) =>
+    fints.connections.filter((c) => c.id === id).map((c) => `${eindeutigerName(c, fints.connections)}: ${text}`)[0] ?? text;
+  const { meldungen, setMeldungen, melden, run } = useMeldungen(setBusy, mitBank);
   const [trennt, setTrennt] = useState<Verbindung | null>(null);
-  const gesperrt = busy !== null || offen !== null;
+  /** Verbindungen, die „Alle abrufen“ nicht zu Ende abgerufen hat, weil es an einem Schritt der Bank anhielt */
+  const [ausstehend, setAusstehend] = useState<readonly string[]>([]);
+  const gesperrt = busy !== null || offen !== null || alleLaeuft;
+  const alle = alleGrund(fints.connections, z);
+  const fehlen = gesperrt || verbinden ? null : nichtAbgerufen(ausstehend, fints.connections);
 
   /** Grund gesperrter Knöpfe an der Zeile mit seiner ID für aria-describedby; mitTrennen, wenn er „Trennen“ nennen muss */
   function grund(c: Verbindung, mitTrennen = false): { id: string; text: string } | null {
-    const g = zeilenGrund(c, fints.connections, { verbinden, offen, busy }, fints.configured);
+    const g = zeilenGrund(c, fints.connections, z, fints.configured);
     return g && (g.trennen || !mitTrennen) ? { id: `${grundId}-${c.id}`, text: g.text } : null;
   }
 
-  async function ergebnis(fuer: string, s: Schritt) {
+  async function ergebnis(fuer: string, s: Schritt, dazu = false) {
     if (s.art !== "fertig") {
       setOffen({ fuer, schritt: s });
       return;
@@ -258,20 +284,31 @@ export function useFintsAbruf(fints: Fints, z: FintsZustand) {
     await router.invalidate({ sync: true });
     setOffen(null);
     if (fuer === "neu") setVerbinden(false);
-    setMeldungen(meldungenAus(s));
+    if (s.ok) setAusstehend((ids) => ids.filter((id) => id !== s.verbindungId));
+    const neue = meldungenAus(s).map((m) => (m.tone === "ok" ? m : { ...m, text: mitBank(fuer, m.text) }));
+    // Danach fehlt oft der Knopf am Status oder das Formular des Schritts; den Fokus bekommt dann die Meldung
+    if (fuer === "neu") return setMeldungen(mitFokus(neue));
+    melden(dazu ? neue : mitFokus(neue));
   }
 
-  /** Gibt zurück, was work liefert; nach einem Fehler undefined */
-  async function run<T>(id: string, work: () => Promise<T>): Promise<T | undefined> {
-    setBusy(id);
+  /** Ruft ab; true, wenn die Bank auf einen Schritt wartet */
+  const abrufen = (c: Verbindung, dazu?: boolean) =>
+    run(
+      c.id,
+      async () => {
+        const s = await sync({ data: c.id });
+        await ergebnis(c.id, s, dazu);
+        return s.art !== "fertig";
+      },
+      dazu,
+    );
+
+  /** Ruft die Banken nacheinander ab, bis eine auf einen Schritt wartet; die übrigen nennt danach der Hinweis im Bereich */
+  async function alleAbrufen() {
+    setAusstehend(fints.connections.map((c) => c.id));
     setMeldungen([]);
-    try {
-      return await work();
-    } catch (e) {
-      setMeldungen([{ tone: "danger", text: errorMessage(e) }]);
-    } finally {
-      setBusy(null);
-    }
+    for (const c of fints.connections) if (await abrufen(c, true)) return;
+    setAusstehend([]);
   }
 
   const trennen = (id: string) =>
@@ -312,42 +349,31 @@ export function useFintsAbruf(fints: Fints, z: FintsZustand) {
         </section>
       )}
       <TrennenDialog verbindung={trennt} onTrennen={trennen} onClose={() => setTrennt(null)} />
-      {meldungen.length > 0 && (
-        <div role="status">
-          <ul className="upload-messages">
-            {meldungen.map((m, i) => (
-              <li key={i} className={`banner banner-${m.tone}`}>
-                {m.text}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+      <MeldungsListe meldungen={meldungen} />
+      {fehlen && <div className="banner banner-info">{fehlen}</div>}
     </>
   );
 
   return {
     configured: fints.configured,
+    fehlen,
     gesperrt,
     /** „Über FinTS verbinden“ ist offen: „Zugang ändern“ und „Jetzt abrufen“ warten */
     verbinden,
     grund,
     /** Knöpfe der Zeile während einer Anfrage an diese Verbindung: „Rufe ab …“, „Trenne …“ */
     laeuft: (c: Verbindung) => (busy === c.id ? "abruf" : busy === `x-${c.id}` ? "trennen" : null),
-    /** Ruft ab; true, wenn die Bank auf einen Schritt wartet */
-    abrufen: (c: Verbindung) =>
-      run(c.id, async () => {
-        const s = await sync({ data: c.id });
-        await ergebnis(c.id, s);
-        return s.art !== "fertig";
-      }),
+    abrufen,
+    alleAbrufen,
+    /** Grund am gesperrten „Alle abrufen“ mit seiner ID für aria-describedby */
+    alleGrund: alle ? { id: `${grundId}-alle`, text: alle } : null,
     zugangAendern: (c: Verbindung) => {
       setVorlage(c);
       setVerbinden(true);
     },
     trennenFragen: (c: Verbindung) => setTrennt(c),
     /** Der Bereich hat Inhalt: Formular, Schritt oder Meldungen */
-    sichtbar: verbinden || zeile !== undefined || meldungen.length > 0,
+    sichtbar: verbinden || zeile !== undefined || meldungen.length > 0 || fehlen !== null,
     bereich,
   };
 }

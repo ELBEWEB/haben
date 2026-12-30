@@ -17,25 +17,24 @@ import {
   exchangeDifferenceBankPosting,
   directBookingText,
   isLohnZahlung,
-  aufKontoAngeboten,
+  aufKontoBuchbar,
   aufRechtsformAngeboten,
-  type DirectBooking,
   type PostingLine,
   inCents,
   type Geldkontowahl,
 } from "@haben/core";
 import { z } from "zod";
-import { asc, inArray } from "drizzle-orm";
 import { withActor } from "../../db/actor.ts";
 import { openBooks, post } from "../buchhaltung/index.ts";
-import { schema, type Tx } from "../../db/index.ts";
+import type { Tx } from "../../db/index.ts";
 import { offeneLohnverbindlichkeit, sperreLohnzahlung } from "../lohn/index.ts";
 import { loadCostCenterCodes, ohneSphaere, SPHAERE_ANLEGEN } from "../kostenstellen/index.ts";
 import { assertUstvaOffen, freigabeNachziehen } from "../umsatzsteuer/index.ts";
 import { kontierungSteuerzahlung, sperreSteuerrueckstellung, steuerangabeSchema, steuerbuchung } from "./steuerzahlung.ts";
 import { darlehenBuchung, loanPartSchema } from "./darlehen.ts";
 import { ueberzahlungBuchung } from "./ueberzahlung.ts";
-import { aufladungBuchung, kategorieAngabeSchema, kategoriebuchung } from "./direkt-kategorie.ts";
+import { aufladungBuchung, eigenesKontoSchema, kategorieAngabeSchema, kategoriebuchung } from "./direkt-kategorie.ts";
+import { direktbuchung, sperreKontierung } from "./direktbuchung.ts";
 import {
   type Buchungsoptionen,
   documentBooking,
@@ -127,6 +126,7 @@ const allocationTargetSchema = z.discriminatedUnion("kind", [
     kind: z.enum(DIRECT_KINDS),
     transactionId: z.uuid(),
     amount: inCents(z.number().int()),
+    ownAccountId: eigenesKontoSchema,
   }),
   // Steuerzahlung oder Erstattung mit Steuerart, Bezugsjahr und Teil (Steuer oder Nebenleistung)
   z.object({ kind: z.literal("steuer"), transactionId: z.uuid(), amount: inCents(z.number().int()), steuer: steuerangabeSchema }),
@@ -166,7 +166,7 @@ const splitPartSchema = z
     z.object({ kind: z.literal("invoice"), invoiceId: z.uuid(), amount: inCents(z.number().int()) }),
     z.object({ kind: z.literal("document"), documentId: z.uuid(), amount: inCents(z.number().int()) }),
     z.object({ kind: z.literal("ustva"), vatReturnId: z.uuid(), amount: inCents(z.number().int()) }),
-    z.object({ kind: z.enum(DIRECT_KINDS), amount: inCents(z.number().int()) }),
+    z.object({ kind: z.enum(DIRECT_KINDS), amount: inCents(z.number().int()), ownAccountId: eigenesKontoSchema }),
     z.object({ kind: z.literal("steuer"), amount: inCents(z.number().int()), steuer: steuerangabeSchema }),
     z.object({ kind: z.literal("darlehen"), amount: inCents(z.number().int()), darlehen: loanPartSchema }),
     z.object({ kind: z.literal("kategorie"), amount: inCents(z.number().int()), kategorie: kategorieAngabeSchema }),
@@ -189,13 +189,15 @@ export type Part =
   | { kind: "document"; documentId: string; amount: number; sammel: true };
 
 export const PRIVAT_NICHT_BUCHBAR =
-  "Auf einem privaten Konto ergeben Kontoführung, Zinserträge, Privat, Geldtransit und Überzahlung keinen Geschäftsvorfall; diese Buchung ist dort nicht möglich.";
+  "Auf einem privaten Konto ergeben Zinserträge, Privat, Geldtransit und Überzahlung keinen Geschäftsvorfall, bei einem Bankkonto auch die Kontoführung nicht; diese Buchung ist dort nicht möglich.";
 
 /** Eine Aufladung gibt es nur im Einzelunternehmen (#1356); in GmbH und UG ist die Zahlung eine Forderung, kein Aufwand */
 const AUFLADUNG_NICHT_BUCHBAR =
   "In GmbH und UG ist eine Aufladung kein Aufwand, sondern eine Forderung an den Anbieter; die Zuordnungsart ist dort nicht möglich.";
 
 async function buchungsKostenstellen(tx: Tx, bank: LockedTransaction, { kind, kost1Id, kost2Id }: Part & z.infer<typeof allocationOptionsSchema>) {
+  // Beim Darlehen gilt die Vorgabe des Darlehens statt der des Kontos (darlehenBuchung, #3672)
+  if (kind === "darlehen") return undefined;
   if (!direktMitKostenstelle(kind)) {
     if (kost1Id || kost2Id) throw new BankError("Kostenstellen sind hier nur für direkt gebuchte Einnahmen und Ausgaben möglich.");
     return undefined;
@@ -233,8 +235,9 @@ export async function bookPart(
   optionen: Buchungsoptionen = {},
   teil?: number,
 ) {
-  // Gebühren, Zinserträge, Privat und Geldtransit ergeben auf einem privaten Konto keinen Geschäftsvorfall (#873)
-  if (!aufKontoAngeboten(part.kind, bank.purpose)) throw new BankError(PRIVAT_NICHT_BUCHBAR);
+  // Zinserträge, Privat und Geldtransit ergeben auf einem privaten Konto keinen Geschäftsvorfall, Gebühren nur beim
+  // Zahlungsdienstleister (#873, #2864)
+  if (!aufKontoBuchbar(part.kind, bank)) throw new BankError(PRIVAT_NICHT_BUCHBAR);
   // Eine Aufladung gibt es nur im Einzelunternehmen (#1356): Eine Gesellschaft mit Bilanz weist den Betrag bis zur
   // Rechnung als Forderung aus (§ 246 Abs. 1 HGB), nicht als Aufwand; die Auswahl bietet sie dort auch nicht an
   if (!aufRechtsformAngeboten(part.kind, company.rechtsform)) throw new BankError(AUFLADUNG_NICHT_BUCHBAR);
@@ -261,11 +264,11 @@ export async function bookPart(
     description = `${label} · ${bank.counterpartyName || "Finanzamt"}`;
     target = { vatReturnId: part.vatReturnId };
   } else if (part.kind === "darlehen") {
-    ({ lines, description, target } = await darlehenBuchung(tx, company.kontenrahmen, bank, part.darlehen.loanId, part.darlehen.part, part.amount));
+    ({ lines, description, target } = await darlehenBuchung(tx, company.kontenrahmen, bank, part.darlehen.loanId, part.darlehen.part, part.amount, part));
   } else if (part.kind === "steuer") {
     ({ lines, description, target } = await steuerbuchung(tx, company, bank, part.steuer, part.amount));
   } else if (part.kind === "kategorie") {
-    ({ lines, description, target } = await kategoriebuchung(tx, company.kontenrahmen, bank, part.kategorie, part.amount, kostenstellen));
+    ({ lines, description, target } = await kategoriebuchung(tx, company, bank, part.kategorie, part.amount, kostenstellen));
   } else if (part.kind === "aufladung") {
     ({ lines, description, target } = aufladungBuchung(bank, part.kategorie, part.amount, company.kontenrahmen));
   } else if (part.kind === "ueberzahlung") {
@@ -275,30 +278,34 @@ export async function bookPart(
     description = `Kursdifferenz · ${bank.counterpartyName || "Bankumsatz"}`;
   } else {
     if (isLohnZahlung(part.kind)) await assertLohnOffen(tx, part.kind, part.amount, company.kontenrahmen);
-    lines = directPosting(part.kind as DirectBooking, part.amount, company.kontenrahmen, company.rechtsform);
+    ({ lines, target } = await direktbuchung(tx, company, part.kind, part.amount, part.ownAccountId));
     if (kostenstellen) {
       const bankkonto = ACCOUNTS[company.kontenrahmen].bank;
       lines = lines.map((line) => (line.account === bankkonto ? line : { ...line, ...kostenstellen }));
     }
-    description = directBookingText(part.kind as DirectBooking, company.rechtsform, bank.counterpartyName);
+    description = directBookingText(part.kind, company.rechtsform, bank.counterpartyName);
   }
   // Privates Konto (#873): Die Richtung des Zahlungskontos gilt für jede Buchungsart — ein Eingang ist eine
   // Privatentnahme, ein Ausgang eine Privateinlage, in GmbH und UG das Gesellschafter-Verrechnungskonto. Die
-  // Entscheidung fällt hier einmal für alle Zweige (privatKontoPosting). Nicht hierher gehören Kontoführung,
-  // Bankgebühren und Zinsen: Die sind auf einem privaten Konto privat, kein Betriebsvorfall (§ 12 Nr. 1 EStG,
-  // § 20 EStG); der Abgleich bietet sie dort nicht an und lehnt sie oben ab (konto-angebot.ts).
+  // Entscheidung fällt hier einmal für alle Zweige (privatKontoPosting). Zinsen und die Gebühren
+  // eines privaten Bankkontos kommen hier nicht an: Sie sind privat (§ 12 Nr. 1 EStG, § 20 EStG) und oben abgelehnt.
+  // Gebühren beim Zahlungsdienstleister sind betrieblich, wenn es die Zahlung ist (§ 4 Abs. 4 EStG, konto-angebot.ts).
   if (bank.purpose === "privat") lines = privatKontoPosting(lines, part.amount, company.kontenrahmen, company.rechtsform);
 
   const kind = part.kind === "ustva" ? "ustVorauszahlung" : part.kind === "ruecklastschrift" ? "invoice" : part.kind;
-  const [allocation] = await insertAllocation(tx, {
-    transactionId: bank.id,
-    kind,
-    amount: part.amount,
-    splitId,
-    date: source?.date,
-    reassignsId: source?.id,
-    ...target,
-  });
+  const [allocation] = await insertAllocation(
+    tx,
+    {
+      transactionId: bank.id,
+      kind,
+      amount: part.amount,
+      splitId,
+      date: source?.date,
+      reassignsId: source?.id,
+      ...target,
+    },
+    optionen.ausfall,
+  );
   await post(tx, company, {
     date,
     description,
@@ -331,6 +338,7 @@ export async function allocateIn(tx: Tx, input: AllocationInput, optionen: Buchu
   if (Math.abs(input.amount) > Math.abs(bank.open)) {
     throw new BankError("Der Betrag ist größer als der noch offene Teil des Umsatzes.");
   }
+  await sperreKontierung(tx, [part]);
   await bookPart(tx, company, bank, part, null, optionen);
 }
 
@@ -373,10 +381,7 @@ export async function allocateSplitIn(tx: Tx, input: SplitInput): Promise<void> 
   });
   if (mitRueckstellung) await sperreSteuerrueckstellung(tx);
   const splitId = randomUUID();
-  // Vor dem ersten Journaleintrag sperren, auch wenn erst ein späterer Teil explizite Kostenstellen trägt.
-  const ids = input.parts.flatMap(({ kost1Id, kost2Id }) => [kost1Id, kost2Id]).filter((id): id is string => id != null);
-  const t = schema.costCenters;
-  if (ids.length) await tx.select({ id: t.id }).from(t).where(inArray(t.id, ids)).orderBy(asc(t.id)).for("share");
+  await sperreKontierung(tx, input.parts);
   for (const [i, part] of input.parts.entries()) await bookPart(tx, company, bank, part, splitId, {}, i + 1);
 }
 

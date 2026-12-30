@@ -9,6 +9,7 @@ import {
   type TaxBreakdown,
 } from "@haben/core";
 import { and, eq, inArray, lte, ne, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
 
 /*
@@ -60,30 +61,41 @@ export interface CorrectionBasis {
  * Korrektur, deren Steuer gerade gerechnet wird; mit `bis` nur Korrekturen bis einschließlich dieses Rechnungsdatums.
  */
 export async function correctionBasis(q: Db | Tx, originalId: string, ohne?: string, bis?: string): Promise<CorrectionBasis> {
+  return (await correctionBases(q, [originalId], ohne, bis)).get(originalId)!;
+}
+
+/** Derselbe Gesamtstand für mehrere Rechnungen, etwa die Abschläge, die eine Schlussrechnung abzieht (#3861) */
+export async function correctionBases(q: Db | Tx, originalIds: string[], ohne?: string, bis?: string): Promise<Map<string, CorrectionBasis>> {
+  if (originalIds.length === 0) return new Map();
   const t = schema.invoiceTaxes;
   const i = schema.invoices;
+  const original = alias(schema.invoices, "original");
   const rows = await q
     .select({
+      originalId: original.id,
       rate: t.rate,
       base: sql<number>`sum(${t.base})::bigint`.mapWith(Number),
       tax: sql<number>`sum(${t.tax})::bigint`.mapWith(Number),
       originalBase: sql<number>`sum(coalesce(${t.originalBase}, ${t.base}))::bigint`.mapWith(Number),
       originalTax: sql<number>`sum(coalesce(${t.originalTax}, ${t.tax}))::bigint`.mapWith(Number),
     })
-    .from(t)
-    .innerJoin(i, eq(i.id, t.invoiceId))
-    .where(
-      and(
-        eq(i.status, "final"),
-        or(eq(i.id, originalId), and(eq(i.correctsId, originalId), eq(i.kind, "korrektur"), bis ? lte(i.issueDate, bis) : undefined)),
-        ohne ? ne(i.id, ohne) : undefined,
-      ),
-    )
-    .groupBy(t.rate);
-  return {
-    document: rows.map((r) => ({ rate: r.rate, base: r.originalBase, tax: r.originalTax })),
-    euro: rows.map((r) => ({ rate: r.rate, base: r.base, tax: r.tax })),
-  };
+    .from(original)
+    .innerJoin(i, or(eq(i.id, original.id), and(eq(i.correctsId, original.id), eq(i.kind, "korrektur"), bis ? lte(i.issueDate, bis) : undefined)))
+    .innerJoin(t, eq(t.invoiceId, i.id))
+    .where(and(inArray(original.id, originalIds), eq(i.status, "final"), ohne ? ne(i.id, ohne) : undefined))
+    .groupBy(original.id, t.rate);
+  return new Map(
+    originalIds.map((id) => {
+      const eigene = rows.filter((r) => r.originalId === id);
+      return [
+        id,
+        {
+          document: eigene.map((r) => ({ rate: r.rate, base: r.originalBase, tax: r.originalTax })),
+          euro: eigene.map((r) => ({ rate: r.rate, base: r.base, tax: r.tax })),
+        },
+      ];
+    }),
+  );
 }
 
 /** Haben die Gesamtsteuer in Belegwährung und in Euro entgegengesetzte Vorzeichen? (PEPPOL-EN16931-R055 in XRechnung) */
@@ -135,11 +147,31 @@ export async function storeInvoiceTaxes(tx: Tx, invoiceId: string, taxes: TaxRow
   }
 }
 
+/** Kaution je Rechnung (#1664) aus ihren Positionen, bei Storno negativ; Rechnungen ohne Kaution fehlen */
+async function kautionen(ids: string[], q: Db | Tx): Promise<Map<string, number>> {
+  const { invoiceId, net, kaution } = schema.invoiceLines;
+  const rows = await q
+    .select({ invoiceId, summe: sql<number>`sum(${net})::bigint`.mapWith(Number) })
+    .from(schema.invoiceLines)
+    .where(and(inArray(invoiceId, ids), eq(kaution, true)))
+    .groupBy(invoiceId);
+  return new Map(rows.map((r) => [r.invoiceId, r.summe]));
+}
+
 /** Gespeicherte Summen je Rechnung in Euro; Rechnungen ohne Positionen haben leere Summen */
 export async function invoiceTotalsById(ids: string[], q: Db | Tx = db): Promise<Map<string, InvoiceTotals>> {
   if (ids.length === 0) return new Map();
   const rows = await q.select().from(schema.invoiceTaxes).where(inArray(schema.invoiceTaxes.invoiceId, ids));
-  return new Map(ids.map((id) => [id, totalsFromTaxes(rows.filter((r) => r.invoiceId === id))]));
+  const kaution = await kautionen(ids, q);
+  return new Map(
+    ids.map((id) => [
+      id,
+      totalsFromTaxes(
+        rows.filter((r) => r.invoiceId === id),
+        kaution.get(id),
+      ),
+    ]),
+  );
 }
 
 /** Steuerzeile in der Währung der Rechnung: bei Fremdwährung die gespeicherten Originalbeträge */
@@ -148,13 +180,13 @@ const inCurrency = (r: typeof schema.invoiceTaxes.$inferSelect): TaxBreakdown =>
 
 /** Summen in der Währung der Rechnung, wie auf PDF und XML; bei Euro dieselben wie invoiceTotalsById */
 export async function invoiceDocumentTotals(id: string, q: Db | Tx = db): Promise<InvoiceTotals> {
-  const rows = await q.select().from(schema.invoiceTaxes).where(eq(schema.invoiceTaxes.invoiceId, id));
-  return totalsFromTaxes(rows.map(inCurrency));
+  return (await invoiceDocumentTotalsById([id], q)).get(id)!;
 }
 
-/** Summen mehrerer Rechnungen in ihrer jeweiligen Währung, etwa für die Abzüge einer Schlussrechnung (#516) */
+/** Summen mehrerer Rechnungen in ihrer jeweiligen Währung, etwa für die Rechnungen zu einem Angebot (#516) */
 export async function invoiceDocumentTotalsById(ids: string[], q: Db | Tx = db): Promise<Map<string, InvoiceTotals>> {
   if (ids.length === 0) return new Map();
   const rows = await q.select().from(schema.invoiceTaxes).where(inArray(schema.invoiceTaxes.invoiceId, ids));
-  return new Map(ids.map((id) => [id, totalsFromTaxes(rows.filter((r) => r.invoiceId === id).map(inCurrency))]));
+  const kaution = await kautionen(ids, q);
+  return new Map(ids.map((id) => [id, totalsFromTaxes(rows.filter((r) => r.invoiceId === id).map(inCurrency), kaution.get(id))]));
 }

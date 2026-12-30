@@ -1,11 +1,12 @@
-import { kalenderjahrZeitraum } from "@haben/core";
+import { type DeliveryStatus, deliveryStatus, kalenderjahrZeitraum } from "@haben/core";
 import { and, between, count, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { db, schema } from "../../db/index.ts";
+import { db, schema, type Db, type Tx } from "../../db/index.ts";
+import { deliveredByConfirmation } from "./delivery-notes.ts";
 
 /*
  * Alle Lieferscheine für die Liste unter Verkauf (#2927), dazu Storno und Ersatz festgeschriebener Lieferscheine (#2711),
- * die auch die Listen in delivery-notes-read.ts brauchen.
+ * die auch die Listen in delivery-notes-read.ts brauchen, und der Lieferstand für die Liste der Bestätigungen (#2712).
  */
 
 const drafts = schema.deliveryNoteDrafts;
@@ -19,15 +20,15 @@ const predecessors = alias(finals, "predecessor");
  * Storno und Ersatz dieser festgeschriebenen Lieferscheine: Datum des Stornos, Nummer des Lieferscheins, der sie ersetzt.
  * In eigenen Abfragen, weil Drizzle in einer Unterabfrage die äußere id nicht qualifiziert.
  */
-export async function cancellationsAndReplacements(ids: string[]) {
+export async function cancellationsAndReplacements(ids: string[], q: Db | Tx = db) {
   const [cancellationRows, replacementRows] = await Promise.all([
     ids.length
-      ? db
+      ? q
           .select({ deliveryNoteId: schema.deliveryNoteCancellations.deliveryNoteId, date: schema.deliveryNoteCancellations.date })
           .from(schema.deliveryNoteCancellations)
           .where(inArray(schema.deliveryNoteCancellations.deliveryNoteId, ids))
       : [],
-    ids.length ? db.select({ id: finals.id, replacesId: finals.replacesId, number: finals.number }).from(finals).where(inArray(finals.replacesId, ids)) : [],
+    ids.length ? q.select({ id: finals.id, replacesId: finals.replacesId, number: finals.number }).from(finals).where(inArray(finals.replacesId, ids)) : [],
   ]);
   const cancelledOn = new Map(cancellationRows.map((row) => [row.deliveryNoteId, row.date]));
   const replacementOf = new Map(replacementRows.map((row) => [row.replacesId!, { id: row.id, number: row.number }]));
@@ -156,4 +157,19 @@ export async function listFinalDeliveryNotes(filter: { year?: number; search?: s
     .orderBy(desc(finals.issueDate), desc(finals.createdAt));
   const { cancelled, replacedBy } = await cancellationsAndReplacements(rows.map((row) => row.id));
   return rows.map((row) => ({ ...row, cancelled: cancelled(row.id), replacedBy: replacedBy(row.id)?.number ?? null }));
+}
+
+/** Lieferstand je Auftragsbestätigung für ihre Liste (#2712), gezählt wie beim Entwurf eines Lieferscheins */
+export async function deliveryStatusByConfirmation(ids: string[]): Promise<Map<string, DeliveryStatus>> {
+  if (ids.length === 0) return new Map();
+  const [rows, delivered] = await Promise.all([
+    db.select({ id: confirmations.id, document: confirmations.document }).from(confirmations).where(inArray(confirmations.id, ids)),
+    deliveredByConfirmation(db, ids),
+  ]);
+  return new Map(
+    rows.map(({ id, document }) => [
+      id,
+      deliveryStatus(document.lines.map((line) => ({ ordered: line.quantity, delivered: delivered.get(`${id}:${line.position}`) ?? 0 }))),
+    ]),
+  );
 }

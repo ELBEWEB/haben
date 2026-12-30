@@ -1,3 +1,4 @@
+import { DEFAULT_OPTIONS } from "@haben/core";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -147,6 +148,14 @@ describe("Stundennachweis (#417)", () => {
     expect(timesheetPdf(doc({ entries: [] }))).toBeNull();
   });
 
+  it.skipIf(!hasPoppler)("gibt den Fußspalten ihre Breite wie die Rechnung: Die IBAN steht in einer Zeile (#1649)", () => {
+    const options = { ...DEFAULT_OPTIONS, footerCustom: true, footerColumns: ["{telefon}", "Geschäftskonto {bank}, IBAN {iban}", "{steuernummer}"] };
+    const woerter = pdfWords(timesheetPdf(doc({ options }))!.pdf);
+    const konto = woerter.find((wort) => wort.text === "Geschäftskonto")!;
+    const zeile = woerter.filter((wort) => Math.abs(wort.y0 - konto.y0) < 1 && wort.x0 >= konto.x0).map((wort) => wort.text);
+    expect(zeile.join(" ")).toContain("IBAN DE89 3704 0044 0532 0130 00");
+  });
+
   // Projekt und Tätigkeit dürfen je 200 Zeichen haben (server/functions/leistungen.ts); das PDF ist ab dem Festschreiben
   // gesperrt, ein verdeckter Satz bliebe also. Prüft die Kästen aller Wörter: keine zwei überlappen.
   it.skipIf(!hasPoppler)("lange Projekte, Wörter und Adressen brechen um, statt in die Nachbarspalte zu laufen", () => {
@@ -259,5 +268,33 @@ describe("Uhrzeiten im Stundennachweis (#2572)", () => {
     const pdf = timesheetPdf(doc({ entries: [lang] }))!.pdf;
     expect(pdfText(pdf)).toContain("9:00–10:30");
     expect(ueberlappendeWoerter(pdfWords(pdf))).toEqual([]);
+  });
+});
+
+describe("Summen je Position bei Artikeln (#2920)", () => {
+  const eintrag = (position: string | null, minutes: number, extra: Partial<TimesheetEntry> = {}): TimesheetEntry => ({
+    workedOn: "2026-10-01",
+    minutes,
+    description: "",
+    project: "",
+    hourlyRateCents: 9500,
+    position,
+    ...extra,
+  });
+
+  it("nennt je Artikel seine Summe, ohne Artikel die je Satz", () => {
+    const data = timesheetPdfData(doc({ entries: [eintrag("Beratung", 60), eintrag("Entwicklung", 120), eintrag(null, 30)] }));
+    expect(data.totals.map((t) => t.label.replace(/\s/g, " "))).toEqual([
+      "Beratung: Stunden zu 95,00 €",
+      "Entwicklung: Stunden zu 95,00 €",
+      "Stunden zu 95,00 €",
+      "Stunden gesamt",
+    ]);
+  });
+
+  it("zwei gleich benannte Artikel zum selben Satz bleiben zwei Positionen, gerundet wie auf der Rechnung", () => {
+    const data = timesheetPdfData(doc({ entries: [eintrag("Beratung", 20, { articleId: "a" }), eintrag("Beratung", 20, { articleId: "b" })] }));
+    // 2 × 0,333 Std. auf der Rechnung, nicht 0,667
+    expect(data.totals.at(-1)!.value).toContain("0,666");
   });
 });

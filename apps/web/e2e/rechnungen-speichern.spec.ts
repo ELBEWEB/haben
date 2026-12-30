@@ -3,7 +3,7 @@ import { testClient } from "../src/server/test-db-client.ts";
 import { currentDay, day } from "./daten.ts";
 import { type Durchlauf, databaseUrlFuer } from "./durchlaeufe.ts";
 import { bestaetigen, durchlaufSeite, editorMenue, kundeWaehlen, rechnungFestschreiben, ueberSchnellsuche, ohneAxeVerstoesse } from "./einrichtung.ts";
-import { gesamtrabattEintragen, gesamtrabattFeld } from "./editor-abschnitte.ts";
+import { editorAbschnittOeffnen, gesamtrabattEintragen, gesamtrabattFeld } from "./editor-abschnitte.ts";
 import { abzugEinspielen } from "./abzug.ts";
 import { pickOption } from "./pick-option.ts";
 import { eingabeNachAktion, fokusNachFehlschlag, kurzNacheinanderSpeichern } from "./felder-sperre.ts";
@@ -12,7 +12,7 @@ import { gehe, warteAufHydrierung, warteAufSeite } from "./warten.ts";
 
 /**
  * Abschnitt von rechnungen (#1742) mit eigenem Server und eigener Datenbank, parallel zu den anderen Abschnitten:
- * Speichern und Festschreiben im Editor, Kopieren, wiederkehrende Rechnungen, Artikel-API, Storno mit Ersatz.
+ * Speichern und Festschreiben im Editor, Kopieren, wiederkehrende Rechnungen, Storno mit Ersatz.
  * Beginnt mit dem Abzug nach der Einrichtung mit drei Kunden und einer festgeschriebenen Rechnung in rechnungen.spec.ts
  * (e2e/abzug.ts).
  */
@@ -114,7 +114,7 @@ test("Position zu 0,00 €: bleibt nach dem Neuladen mit 0,00 stehen, mit Hinwei
  * Adresse des neuen Entwurfs, danach mit dem neuen `updatedAt` im `key`. Was man bis dahin tippt, ginge verloren (#1148):
  * Beim ersten Speichern steht bis dahin die Ladeansicht statt des Editors (Seitenwechsel, `routes/_app.tsx`), beim weiteren
  * sind die Felder gesperrt. Die Eingabe landet erst im neu aufgebauten Editor. Das Neuladen ist verzögert, damit die Lücke
- * sicher entsteht.
+ * sicher entsteht. Danach, ohne Verzögerung, kurz nacheinander gespeichert: Der Editor baut sich jedes Mal neu auf (#1804).
  */
 async function eingabeNachDemSpeichern(bereich: "rechnungen" | "angebote") {
   await go(`/${bereich}/neu`);
@@ -146,7 +146,11 @@ async function eingabeNachDemSpeichern(bereich: "rechnungen" | "angebote") {
   await beschreibung.fill("Beim zweiten Speichern getippt");
   await expect(page.getByText("Entwurf gespeichert.")).toBeVisible();
   await expect(beschreibung).toHaveValue("Beim zweiten Speichern getippt");
-  await page.unroute(abfrage);
+  await page.unrouteAll({ behavior: "wait" });
+
+  await test.step("Kurz nacheinander gespeichert (#1804)", async () => {
+    await kurzNacheinanderSpeichern({ feld: beschreibung, speichern, texte: ["Stand eins", "Stand zwei", "Stand drei"] });
+  });
 
   // Nicht festschreiben: die Nummern der übrigen Tests bleiben, wie sie sind
   await editorMenue(page, "Entwurf löschen");
@@ -154,41 +158,12 @@ async function eingabeNachDemSpeichern(bereich: "rechnungen" | "angebote") {
   await expect(page).toHaveURL(new RegExp(`/${bereich}(?:\\?.*)?$`));
 }
 
-test("Neue Rechnung: Eingaben direkt nach dem Speichern bleiben erhalten (#1148)", async () => {
+test("Neue Rechnung: Eingaben direkt nach dem Speichern bleiben erhalten, auch kurz nacheinander gespeichert (#1148, #1804)", async () => {
   await eingabeNachDemSpeichern("rechnungen");
 });
 
-test("Neues Angebot: Eingaben direkt nach dem Speichern bleiben erhalten (#1148)", async () => {
+test("Neues Angebot: Eingaben direkt nach dem Speichern bleiben erhalten, auch kurz nacheinander gespeichert (#1148, #1804)", async () => {
   await eingabeNachDemSpeichern("angebote");
-});
-
-/** Kurz nacheinander gespeichert, baut sich der Editor jedes Mal mit dem gespeicherten Stand neu auf (#1804) */
-async function kurzNacheinanderImEntwurf(bereich: "rechnungen" | "angebote") {
-  await go(`/${bereich}/neu`);
-  await kundeWaehlen(page);
-  const beschreibung = bezeichnungFeld(page, 1);
-  await beschreibung.fill("Erster Stand");
-  await page.getByLabel("Menge Position 1").fill("1");
-  await page.getByLabel(/Einzelpreis (?:netto |brutto )?Position 1/).fill("100,00");
-  const speichern = page.getByRole("button", { name: "Speichern", exact: true });
-  await speichern.click();
-  // Ein gespeicherter Entwurf steht unter seiner Id als Adresse
-  await expect(page).toHaveURL(new RegExp(`/${bereich}/[0-9a-f-]{36}$`));
-
-  await kurzNacheinanderSpeichern({ feld: beschreibung, speichern, texte: ["Stand eins", "Stand zwei", "Stand drei"] });
-
-  // Nicht festschreiben: die Nummern der übrigen Tests bleiben, wie sie sind
-  await editorMenue(page, "Entwurf löschen");
-  await bestaetigen(page, "Entwurf löschen");
-  await expect(page).toHaveURL(new RegExp(`/${bereich}(?:\\?.*)?$`));
-}
-
-test("Rechnungsentwurf: Kurz nacheinander gespeichert, baut sich der Editor jedes Mal neu auf (#1804)", async () => {
-  await kurzNacheinanderImEntwurf("rechnungen");
-});
-
-test("Angebotsentwurf: Kurz nacheinander gespeichert, baut sich der Editor jedes Mal neu auf (#1804)", async () => {
-  await kurzNacheinanderImEntwurf("angebote");
 });
 
 /**
@@ -342,81 +317,13 @@ test("Wiederkehrende Rechnung: Leistungszeitraum bis zum Rechnungsmonat, die Vor
   const zeitraum = page.getByLabel("Leistungszeitraum", { exact: true });
   await pickOption(zeitraum, "Bis zum Rechnungsmonat");
   await bezeichnungFeld(page, 1).fill("Wartung {quartal} {jahr}");
-  const vorschau = page.getByRole("region", { name: "Vorschau" });
+  const vorschau = page.getByRole("region", { name: "Nächste Rechnung" });
   await expect(vorschau).toContainText("Am 31.12.2026, Leistungszeitraum 01.10.2026 – 31.12.2026");
   await expect(vorschau.getByRole("listitem").first()).toHaveText("Wartung Q4 2026");
   // Bei Wochen heißt derselbe Modus nach dem Rechnungsdatum und endet an ihm
   await pickOption(page.getByLabel("Intervall", { exact: true }), "alle 2 Wochen");
   await expect(zeitraum).toHaveText("Bis zum Rechnungsdatum");
   await expect(vorschau).toContainText("Am 31.12.2026, Leistungszeitraum 18.12.2026 – 31.12.2026");
-});
-
-test("Artikel-API: Token, Anlegen, Suchen und Ändern im Katalog (#297)", async ({ request }) => {
-  await go("/einstellungen?bereich=ki");
-  const access = page.getByLabel("Zugang für KI-Assistenten und API einschalten");
-  if (!(await access.isChecked())) {
-    await access.click();
-    await expect(access).toBeChecked();
-  }
-  const tokens = page.getByRole("region", { name: "API-Tokens" });
-  const form = tokens.getByRole("form", { name: "Neues Token" });
-  const scopes = form.getByRole("group", { name: "Rechte" });
-  async function tokenHeaders(name: string, scope: "artikel:lesen" | "artikel:schreiben") {
-    await form.getByLabel("Name").fill(name);
-    await scopes.getByRole("group", { name: "KI-Assistent (MCP)" }).getByRole("button", { name: "Aus" }).click();
-    const stufe = scope === "artikel:lesen" ? "Lesen" : "Schreiben";
-    await scopes.getByRole("group", { name: "Artikel" }).getByRole("button", { name: stufe }).click();
-    await form.getByRole("button", { name: "Token anlegen" }).click();
-    const token = await tokens.getByLabel(new RegExp(`Token für „${name}“`)).inputValue();
-    expect(token).toMatch(/^hb_/);
-    // Beim Neuladen der Tokenliste wird das Formular ersetzt.
-    await expect(tokens.locator(".history-row", { hasText: name })).toBeVisible();
-    return { Authorization: `Bearer ${token}` };
-  }
-  const reader = await tokenHeaders("Artikel lesen E2E", "artikel:lesen");
-  const writer = await tokenHeaders("Artikel schreiben E2E", "artikel:schreiben");
-
-  const path = "/api/v1/artikel";
-  const article = {
-    number: "KAT-E2E-297",
-    description: "Netzwerksprechstunde",
-    detail: "Fernwartung nach Termin",
-    unit: "Std.",
-    unitPrice: 6500,
-    taxRate: 1900,
-    priceIncludesTax: true,
-    note: "Preis je Stunde",
-  };
-  // Rechte, ungültige Daten, Seiten und 404 prüft api.test.ts; hier der Weg über die Oberfläche und HTTP
-  const created = await request.post(path, { headers: writer, data: article });
-  expect(created.status()).toBe(201);
-  const result = (await created.json()) as { id: string };
-  expect(result).toMatchObject({ ...article, id: expect.any(String), archived: false });
-  const resource = `${path}/${result.id}`;
-  expect(created.headers().location).toBe(resource);
-
-  const byNumber = await request.get(path, { headers: reader, params: { q: article.number.toLowerCase(), limit: 1 } });
-  expect(byNumber.status()).toBe(200);
-  expect(await byNumber.json()).toMatchObject({ data: [result], total: 1, limit: 1, offset: 0 });
-  const single = await request.get(resource, { headers: reader });
-  expect(single.status()).toBe(200);
-  expect(await single.json()).toEqual(result);
-
-  const changes = { unitPrice: 7550, description: "Netzwerksprechstunde am Nachmittag" };
-  const updated = await request.patch(resource, { headers: writer, data: changes });
-  expect(updated.status()).toBe(200);
-  expect(await updated.json()).toMatchObject({ ...article, ...changes, id: result.id, archived: false });
-
-  await go("/artikel");
-  const list = page.getByRole("region", { name: "Artikelliste" });
-  const row = list.locator(".article-cols").filter({ hasText: changes.description });
-  await expect(row).toContainText("75,50\u00a0€ brutto je Std.");
-  await row.getByRole("button", { name: "Archivieren", exact: true }).click();
-  await expect(page.getByRole("status").filter({ hasText: "Artikel archiviert." })).toBeVisible();
-  const active = await request.get(path, { headers: writer, params: { q: changes.description } });
-  expect(await active.json()).toMatchObject({ data: [], total: 0 });
-  const archived = await request.get(path, { headers: writer, params: { q: changes.description, archived: true } });
-  expect(await archived.json()).toMatchObject({ data: [{ id: result.id, archived: true }], total: 1 });
 });
 
 test("Lieferschein aus der Rechnung: ein Lieferdatum in einem anderen Monat ist ein Hinweis, keine Sperre (#390)", async () => {
@@ -426,7 +333,7 @@ test("Lieferschein aus der Rechnung: ein Lieferdatum in einem anderen Monat ist 
     lines: [["Netzteil mit Lieferung", "1", "80,00"]],
     gross: "95,20",
   });
-  await page.getByRole("region", { name: "Lieferscheine" }).getByRole("button", { name: "Lieferschein anlegen" }).click();
+  await (await editorAbschnittOeffnen(page, "Lieferscheine")).getByRole("button", { name: "Lieferschein anlegen" }).click();
   await page.waitForURL(/lieferscheine\/[0-9a-f-]{36}$/);
   const lieferdatum = page.getByLabel("Lieferdatum", { exact: true });
   const rechnungstag = day(-4).split("-").reverse().join(".");
@@ -628,15 +535,90 @@ test("0 % auf „Regulär“: Rückfrage vor dem Festschreiben, Abbrechen lässt
   await expect(rueckfrage.getByRole("button", { name: "Abbrechen" })).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(rueckfrage).toHaveCount(0);
+  // Der Fokus steht wieder auf dem gedrückten Knopf, nicht am Seitenanfang (#4135): im Kopf, am Handy in der Leiste, auch nach Esc
+  await expect(festschreiben).toBeFocused();
+  await page.setViewportSize({ width: 375, height: 812 });
+  const inDerLeiste = page.locator(".main > .action-bar").getByRole("button", { name: "Festschreiben" });
+  await inDerLeiste.press("Enter");
+  await bestaetigen(page, "Festschreiben");
+  await expect(rueckfrage.getByRole("button", { name: "Abbrechen" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(rueckfrage).toHaveCount(0);
+  await expect(inDerLeiste).toBeFocused();
+  if (viewport) await page.setViewportSize(viewport);
+
+  // Scheitert „Trotzdem festschreiben“, steht er ebenso dort
+  const trotzdem = rueckfrage.getByRole("button", { name: "Trotzdem festschreiben" });
+  await festschreiben.press("Enter");
+  await bestaetigen(page, "Festschreiben");
+  await expect(trotzdem).toBeVisible();
+  const serverFunktion = (url: URL) => url.pathname.startsWith("/_serverFn/");
+  await page.route(serverFunktion, (route) => (route.request().method() === "POST" ? route.abort() : route.fallback()));
+  await trotzdem.press("Enter");
+  await expect(page.getByRole("alert").filter({ hasText: /fetch|Netzwerk|network/i })).toBeVisible();
+  await expect(festschreiben).toBeFocused();
+  await page.unroute(serverFunktion);
+
   await page.reload();
   await warteAufHydrierung(page);
   await expect(page.getByText(/Festgeschrieben/)).toHaveCount(0);
 
   await festschreiben.click();
   await bestaetigen(page, "Festschreiben");
-  await rueckfrage.getByRole("button", { name: "Trotzdem festschreiben" }).press("Enter");
+  await trotzdem.press("Enter");
   await expect(page.getByText(/Festgeschrieben/).first()).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText("1.310,00 €").first()).toBeVisible();
+});
+
+test("Privatkunde im EU-Ausland: Rückfrage über der Schwelle, danach Ergebnis auf der Seite Umsatzsteuer und in der Übersicht (#3656)", async () => {
+  await go("/kontakte/neu");
+  await page.getByLabel("Name oder Firma").fill("Leopold Beispiel");
+  await page.getByLabel("Straße und Hausnummer").fill("Musterring 4");
+  const land = page.getByRole("combobox", { name: "Land", exact: true });
+  await land.fill("Österreich");
+  await land.press("Enter");
+  await page.getByLabel("PLZ").fill("1010");
+  await page.getByLabel("Ort").fill("Wien");
+  await page.getByRole("button", { name: "Kontakt anlegen" }).click();
+  await expect(page.getByRole("heading", { name: "Versionen" })).toBeVisible();
+
+  await go("/rechnungen/neu");
+  await kundeWaehlen(page, "Leopold Beispiel · Wien");
+  await bezeichnungFeld(page, 1).fill("Onlinekurs als Aufzeichnung");
+  await page.getByLabel("Menge Position 1").fill("1");
+  await page.getByLabel(/Einzelpreis (?:netto |brutto )?Position 1/).fill("10000,01");
+  const steuer = await editorAbschnittOeffnen(page, "Steuer und Währung");
+  await pickOption(steuer.getByRole("combobox", { name: "Kunde in Österreich" }), "Privatkunde");
+  await pickOption(steuer.getByRole("combobox", { name: "Art der Leistung" }), "Digital oder Versand");
+  await page.getByRole("button", { name: "Speichern", exact: true }).click();
+  await page.waitForURL(/\/rechnungen\/[0-9a-f-]{36}$/);
+  await warteAufSeite(page);
+
+  const festschreiben = page.locator(".main > .page-head").getByRole("button", { name: "Festschreiben" });
+  const rueckfrage = page.getByRole("dialog", { name: "Rechnung über der EU-Schwelle festschreiben?" });
+  await festschreiben.click();
+  await bestaetigen(page, "Festschreiben");
+  await expect(rueckfrage).toContainText("10.000,01 €");
+  await rueckfrage.getByRole("button", { name: "Abbrechen" }).click();
+  await expect(rueckfrage).toHaveCount(0);
+  await expect(festschreiben).toBeFocused();
+  await expect(page.getByText(/Festgeschrieben/)).toHaveCount(0);
+
+  await festschreiben.click();
+  await bestaetigen(page, "Festschreiben");
+  await rueckfrage.getByRole("button", { name: "Trotzdem festschreiben" }).click();
+  await expect(page.getByText(/Festgeschrieben/).first()).toBeVisible({ timeout: 30_000 });
+
+  await go("/");
+  const hinweis = page.getByRole("region", { name: "Privatkunden in anderen EU-Ländern" });
+  await expect(hinweis).toContainText("Nächster Schritt");
+  await expect(hinweis.getByRole("link", { name: /One-Stop-Shop beim BZSt/ })).toBeVisible();
+  await hinweis.getByRole("link", { name: "Summen und Rechnungen ansehen" }).click();
+  await page.waitForURL(/\/umsatzsteuer\/.+#eu-schwelle$/);
+  await warteAufSeite(page);
+  await expect(page.getByText(/Schwelle mit Rechnung .+ überschritten/)).toBeVisible();
+  await expect(page.getByRole("row", { name: /Österreich.*10\.000,01/ }).first()).toBeVisible();
+  await ohneAxeVerstoesse(page, ["/", new URL(page.url()).pathname]);
 });
 
 test("Seiten mit den Daten dieses Abschnitts ohne axe-Verstöße", async () => {

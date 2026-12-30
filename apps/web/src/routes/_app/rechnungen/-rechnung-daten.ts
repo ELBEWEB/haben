@@ -4,14 +4,14 @@ import type { getInvoiceDetail } from "../../../server/functions/invoices.ts";
 
 export type Detail = Awaited<ReturnType<typeof getInvoiceDetail>>;
 
-export const titleOf = (invoice: Detail["invoice"]) => invoiceTitle(invoice.kind, invoice.variant);
+export const titleOf = (invoice: Detail["invoice"]) => invoiceTitle(invoice.kind, invoice.variant, invoice.documentType);
 
 /** Ob die Rechnung schon einmal erfolgreich per E-Mail ging; dann heißt der Knopf „Erneut senden“ */
 export const versendet = (mails: Detail["mails"]) => mails.some((m) => m.kind === "rechnung" && m.ok);
 
 /**
  * Ob die Rechnung schon beim Kunden ist: per E-Mail aus Haben versendet, beim Umzug als offener Posten übernommen
- * (docs/rechnungen.md, Übernommene Rechnungen) oder von einem anderen Programm ausgestellt, das sie selbst verschickt
+ * (docs/rechnungen-fremdsystem.md, Übernommene Rechnungen) oder von einem anderen Programm ausgestellt, das sie selbst verschickt
  * (Ausgangsrechnung hochladen, `external_source` „fremdsystem“)
  */
 export const beimKunden = ({ mails, invoice }: Pick<Detail, "mails" | "invoice">) =>

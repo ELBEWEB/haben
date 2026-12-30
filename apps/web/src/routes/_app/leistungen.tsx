@@ -3,7 +3,7 @@ import { formatDuration } from "@haben/core";
 import { Link, createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
-import { z } from "zod";
+import { z } from "zod/mini";
 import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
 import { textfilterWechsel } from "../../components/ListenFilter.tsx";
 import { NoticeBanner } from "../../components/NoticeBanner.tsx";
@@ -17,15 +17,18 @@ import type { Notice } from "../../lib/use-action.ts";
 import { useBereichAktiv } from "../../lib/use-bereich.ts";
 import { getServiceEntries, removeServiceEntry } from "../../server/functions/leistungen.ts";
 import { menueGruppe } from "../../lib/menue-gruppe.ts";
+import { textInAdresse } from "../../lib/text-in-adresse.ts";
 import { neuParam, useNeuAusAdresse } from "../../lib/use-neu-aus-adresse.ts";
+import { useVertrieb } from "../../lib/use-rolle.tsx";
 
 const searchSchema = z.object({
-  kunde: z.uuid().optional(),
-  von: z.iso.date().optional(),
-  bis: z.iso.date().optional(),
-  stand: z.enum(["offen", "abgerechnet", "nicht-abrechenbar"]).optional(),
-  projekt: z.union([z.string(), z.number()]).transform(String).pipe(z.string().max(200)).optional(),
-  taetigkeit: z.union([z.string(), z.number()]).transform(String).pipe(z.string().max(200)).optional(),
+  kunde: z.optional(z.uuid()),
+  artikel: z.optional(z.uuid()),
+  von: z.optional(z.iso.date()),
+  bis: z.optional(z.iso.date()),
+  stand: z.optional(z.enum(["offen", "abgerechnet", "nicht-abrechenbar"])),
+  projekt: z.optional(textInAdresse(z.string().check(z.maxLength(200)))),
+  taetigkeit: z.optional(textInAdresse(z.string().check(z.maxLength(200)))),
   /** „Neuer Zeiteintrag“ aus der Schnellsuche (#1052) */
   neu: neuParam,
 });
@@ -36,6 +39,7 @@ export const Route = createFileRoute("/_app/leistungen")({
   validateSearch: searchSchema,
   loaderDeps: ({ search }) => ({
     kunde: search.kunde,
+    artikel: search.artikel,
     von: search.von,
     bis: search.bis,
     stand: search.stand,
@@ -44,14 +48,22 @@ export const Route = createFileRoute("/_app/leistungen")({
   }),
   loader: ({ deps }) =>
     getServiceEntries({
-      data: { contactId: deps.kunde, from: deps.von, to: deps.bis, status: deps.stand, project: deps.projekt, description: deps.taetigkeit },
+      data: {
+        contactId: deps.kunde,
+        articleId: deps.artikel,
+        from: deps.von,
+        to: deps.bis,
+        status: deps.stand,
+        project: deps.projekt,
+        description: deps.taetigkeit,
+      },
     }),
   head: () => ({ meta: [{ title: tabTitel("Zeiteinträge") }] }),
   component: ServiceEntriesPage,
 });
 
 function ServiceEntriesPage() {
-  const { entries, customers } = Route.useLoaderData();
+  const { entries, customers, articles } = Route.useLoaderData();
   const heute = useHeute();
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
@@ -71,13 +83,14 @@ function ServiceEntriesPage() {
     setNotice(null);
   };
   useNeuAusAdresse(() => openForm("creating"), formOpen);
-  const newButton = (
+  const vertrieb = useVertrieb();
+  const newButton = vertrieb ? null : (
     <button type="button" className="btn btn-primary" onClick={() => openForm("creating")}>
       Neuer Eintrag
     </button>
   );
 
-  const filtered = Boolean(search.kunde || search.von || search.bis || search.stand || search.projekt || search.taetigkeit);
+  const filtered = Boolean(search.kunde || search.artikel || search.von || search.bis || search.stand || search.projekt || search.taetigkeit);
   const auswahl = useAbrechnenAuswahl(
     billing,
     search.stand,
@@ -104,29 +117,32 @@ function ServiceEntriesPage() {
         neu={newButton}
       />
       <p className="muted small" style={{ margin: 0, maxWidth: 760 }}>
-        Zeiteinträge je Kunde, von Hand oder aus einem Zeiterfassungsprogramm wie Kimai über die REST-API. Jeder Eintrag behält den Stundensatz vom Anlegen.
+        Zeiteinträge je Kunde, von Hand oder aus einem Zeiterfassungsprogramm wie Kimai über die REST-API. Jeder Eintrag behält den Stundensatz vom Anlegen; mit
+        Artikel gilt dessen Preis beim Abrechnen.
       </p>
       <div className="stack" style={{ gap: 16 }}>
-        {billing && (
-          <Abrechnen auswahl={auswahl} search={search} entries={entries} customers={customers} filter={filter} schliessen={() => setBilling(false)} />
-        )}
-        {(creating || editing !== null) && (
-          <ServiceEntryForm
-            key={editing?.id ?? "neu"}
-            entry={editing}
-            customers={customers}
-            today={heute}
-            defaultContactId={search.kunde}
-            onDone={(n) => {
-              setEditing(null);
-              setCreating(false);
-              setNotice(n);
-            }}
-          />
-        )}
+        <Formulare
+          abrechnen={billing ? { auswahl, search, entries, customers, articles, filter, schliessen: () => setBilling(false) } : null}
+          eintrag={
+            creating || editing !== null
+              ? {
+                  entry: editing,
+                  customers,
+                  articles,
+                  today: heute,
+                  defaultContactId: search.kunde,
+                  onDone: (n) => {
+                    setEditing(null);
+                    setCreating(false);
+                    setNotice(n);
+                  },
+                }
+              : null
+          }
+        />
         <NoticeBanner notice={notice} />
         <EintragLoeschen entry={confirm} names={names} melden={setNotice} schliessen={() => setConfirm(null)} />
-        <LeistungsFilter search={search} customers={customers} filter={filter} standFest={billing} gezeigt={entries.length} />
+        <LeistungsFilter search={search} customers={customers} articles={articles} filter={filter} standFest={billing} gezeigt={entries.length} />
         <section className="card" aria-label="Leistungsliste">
           {entries.length === 0 ? (
             <LeistungslisteLeer
@@ -151,6 +167,22 @@ function ServiceEntriesPage() {
           )}
         </section>
       </div>
+    </>
+  );
+}
+
+/** Über der Liste: „Abrechnen“ und das Formular zum Anlegen oder Ändern, je nachdem, was offen ist */
+function Formulare({
+  abrechnen,
+  eintrag,
+}: {
+  abrechnen: React.ComponentProps<typeof Abrechnen> | null;
+  eintrag: React.ComponentProps<typeof ServiceEntryForm> | null;
+}) {
+  return (
+    <>
+      {abrechnen && <Abrechnen {...abrechnen} />}
+      {eintrag && <ServiceEntryForm key={eintrag.entry?.id ?? "neu"} {...eintrag} />}
     </>
   );
 }

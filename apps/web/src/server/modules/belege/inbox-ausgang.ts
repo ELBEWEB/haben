@@ -1,30 +1,41 @@
+import type { InvoiceDocumentType } from "@haben/core";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { withActor } from "../../db/actor.ts";
 import { db, schema, type Tx } from "../../db/index.ts";
 import { UserError } from "../../errors.ts";
 import { loadFile, sha256Of, sniff, storeFile } from "../../storage.ts";
+import { ausgangsDateiProblem } from "../rechnungen/index.ts";
 import { DocumentError } from "./document-error.ts";
-import { documentFileProblem } from "./belegdatei.ts";
+import { belegDateiname, documentFileProblem } from "./belegdatei.ts";
 
 /**
- * Ausgangsrechnungen, die auf das Übernehmen warten: aus dem Ordner für Ausgangsrechnungen des Postfachs (#660) oder über die
- * REST-API eingeliefert (#297). Abgelegt wird das PDF mit Absender und Betreff bzw. dem Namen des Tokens; gebucht wird erst,
- * wenn der Nutzer die Angaben geprüft hat (Rechnungen, „Zu übernehmen“).
+ * Ausgangsrechnungen, die auf das Übernehmen warten: aus dem Ordner für Ausgangsrechnungen des Postfachs (#660), über die
+ * REST-API eingeliefert (#297) oder zu mehreren hochgeladen (#4170). Abgelegt wird die Datei mit Absender und Betreff bzw. dem
+ * Namen des Tokens;
+ * gebucht wird erst, wenn der Nutzer die Angaben geprüft hat (Rechnungen, „Zu übernehmen“).
  */
 
 export type OutgoingRow = typeof schema.inboxOutgoing.$inferSelect;
 
+/**
+ * Belegart, die schon vor dem Übernehmen feststeht (#3744): Aus einem Beleg kommen nur Gutschriften (#2584), sonst nennen sie
+ * die Angaben der REST-API. Ein PDF ohne solche Angaben liest erst das Formular; bis dahin heißt es Rechnung.
+ */
+export const documentTypeOf = (row: Pick<OutgoingRow, "herkunft" | "angaben">): InvoiceDocumentType | null =>
+  row.herkunft === "beleg" || row.angaben?.art === "gutschrift" ? "gutschrift" : null;
+
 type Quelle = Pick<typeof schema.inboxOutgoing.$inferInsert, "herkunft" | "sender" | "subject" | "receivedAt" | "angaben">;
 
 /**
- * Legt ein PDF als wartende Ausgangsrechnung ab. Dieselbe Datei ein zweites Mal, auch eine verworfene oder übernommene, ist
+ * Legt ein PDF oder eine E-Rechnung als XML als wartende Ausgangsrechnung ab. Dieselbe Datei ein zweites Mal, auch eine verworfene oder übernommene, ist
  * ein Duplikat: Dann bleibt der vorhandene Eintrag, wie er ist (sha256 ist eindeutig, auch bei gleichzeitigen Anfragen).
  */
 async function ablegen(actor: string, file: { bytes: Uint8Array; filename: string }, quelle: Quelle): Promise<{ row: OutgoingRow; duplicate: boolean }> {
   const problem = documentFileProblem(file);
   if (problem) throw new DocumentError(problem.message);
+  const unpassend = await ausgangsDateiProblem(file);
+  if (unpassend) throw new DocumentError(`${file.filename}: ${unpassend}`);
   const type = sniff(file.bytes)!;
-  if (type.kind !== "pdf") throw new DocumentError(`${file.filename}: Ausgangsrechnungen übernimmt Haben nur als PDF.`);
   const sha256 = sha256Of(file.bytes);
   const known = await outgoingBySha256(sha256);
   if (known) return { row: known, duplicate: true };
@@ -34,7 +45,7 @@ async function ablegen(actor: string, file: { bytes: Uint8Array; filename: strin
       .insert(schema.inboxOutgoing)
       .values({
         sha256,
-        filename: file.filename.slice(0, 200),
+        filename: belegDateiname(file.filename, type.kind),
         mimeType: type.mimeType,
         size: file.bytes.byteLength,
         ...quelle,
@@ -72,6 +83,11 @@ export function einliefernAusgang(
   api: { tokenName: string; angaben: Record<string, unknown> | null },
 ): Promise<{ row: OutgoingRow; duplicate: boolean }> {
   return ablegen(actor, file, { herkunft: "api", sender: api.tokenName, subject: "", receivedAt: new Date(), angaben: api.angaben });
+}
+
+/** Eines von mehreren PDFs, die der Inhaber selbst hochgeladen hat (#4170) */
+export function hochladenAblegen(actor: string, file: { bytes: Uint8Array; filename: string }): Promise<{ row: OutgoingRow; duplicate: boolean }> {
+  return ablegen(actor, file, { herkunft: "upload", sender: "", subject: "", receivedAt: new Date() });
 }
 
 /**
@@ -122,7 +138,7 @@ export async function listOutgoing(): Promise<OutgoingRow[]> {
   return db.select().from(schema.inboxOutgoing).where(eq(schema.inboxOutgoing.status, "offen")).orderBy(asc(schema.inboxOutgoing.createdAt));
 }
 
-/** Das PDF einer wartenden Ausgangsrechnung für das Übernehmen-Formular */
+/** Die Datei einer wartenden Ausgangsrechnung für das Übernehmen-Formular */
 export async function outgoingFile(id: string): Promise<{ row: OutgoingRow; bytes: Uint8Array }> {
   const [row] = await db
     .select()

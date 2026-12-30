@@ -135,6 +135,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       { to: "/ueberweisungen", icon: "transfer", label: "Überweisungen" },
       // Pauschalen ersetzen Ausgaben des Inhabers, eine GmbH oder UG hat sie nicht
       { to: "/pauschalen", icon: "pauschale", label: "Pauschalen", nurEinzelunternehmen: true },
+      { to: "/fahrtenbuch", icon: "route", label: "Fahrtenbuch" },
       { to: "/anlagen", icon: "assets", label: "Anlagen" },
     ],
   },
@@ -186,6 +187,25 @@ export const NAV_GROUPS: readonly NavGroup[] = [
   },
 ];
 
+/**
+ * Seiten unter einem Menüpunkt, die nicht im Menü stehen: Die Schnellsuche findet sie nach Namen und Fachwörtern, solange
+ * ihr Menüpunkt sichtbar ist; `keywordsEinzelunternehmen` für Karten, die es nur dort gibt
+ */
+const UNTERSEITEN: readonly { unter: string; to: string; label: string; keywords: string; keywordsEinzelunternehmen?: string }[] = [
+  { unter: "/auswertungen", to: "/auswertungen/bwa", label: "BWA", keywords: "Betriebswirtschaftliche Auswertung Kostenarten Betriebsergebnis" },
+  { unter: "/auswertungen", to: "/auswertungen/kunden", label: "Kunden", keywords: "Umsatz je Kunde" },
+  {
+    unter: "/auswertungen",
+    to: "/auswertungen/liquiditaet",
+    label: "Liquidität",
+    keywords: "Liquiditätsvorschau Kontostand Mindestbestand Szenario Rückblick Planposten Privatentnahme",
+    keywordsEinzelunternehmen: "Steuer-Rücklage Steuerrücklage Steuern zurücklegen",
+  },
+  { unter: "/auswertungen", to: "/auswertungen/vertraege", label: "Verträge", keywords: "Vertrag Fixkosten feste Einnahmen Ausgaben" },
+  { unter: "/auswertungen", to: "/auswertungen/vorpruefung", label: "Vorprüfung", keywords: "Monatscheck Monat vollständig fehlt offen" },
+  { unter: "/auswertungen", to: "/auswertungen/planung", label: "Planung", keywords: "Plan Jahresplan Budget Soll-Ist" },
+];
+
 /** Navigation der Steuerberatung: nur lesen */
 export const STEUERBERATUNG_NAV: readonly NavGroup[] = [
   {
@@ -198,6 +218,21 @@ export const STEUERBERATUNG_NAV: readonly NavGroup[] = [
       { to: "/konten", icon: "ledger", label: "Konten" },
       { to: "/belege", icon: "receipt", label: "Belege" },
       { to: "/rechnungen", icon: "invoice", label: "Rechnungen" },
+    ],
+  },
+];
+
+/** Navigation von „vertrieb“ (#607) */
+export const VERTRIEB_NAV: readonly NavGroup[] = [
+  {
+    label: "Verkauf",
+    icon: "invoice",
+    hinweis: "Angebote, Rechnungsentwürfe und Zeiteinträge",
+    links: [
+      { to: "/angebote", icon: "quote", label: "Angebote" },
+      { to: "/rechnungen", icon: "invoice", label: "Rechnungen" },
+      { to: "/leistungen", icon: "clock", label: "Zeiteinträge" },
+      { to: "/zugang", icon: "settings", label: "Mein Zugang" },
     ],
   },
 ];
@@ -218,8 +253,11 @@ export interface SichtbareSeite {
 
 export const vomBetreiber = (seite: EigeneSeiteNav) => seite.id.startsWith("betreiber-");
 
-/** `passesMode`: Link des Betreibers mit `mode = true`, er trägt den gewählten Modus in der Adresse (#3394) */
-export type EigeneSeiteNav = Pick<CustomPage, "id" | "name" | "url" | "position" | "openMode"> & { passesMode?: true };
+/**
+ * `passesMode`: Link des Betreibers mit `mode = true`, er trägt den gewählten Modus in der Adresse (#3394).
+ * `blocked`: liegt auf dem Hostnamen von Haben (`sharesHost`); Haben öffnet die Seite nicht, sondern erklärt es
+ */
+export type EigeneSeiteNav = Pick<CustomPage, "id" | "name" | "url" | "position" | "openMode"> & { passesMode?: true; blocked?: true };
 
 /**
  * Gemeinsames Ziel für Menü, Einstellungen und Schnellsuche. Menü und Suche zeigen dazu ein Symbol (#3242). Mit
@@ -227,7 +265,7 @@ export type EigeneSeiteNav = Pick<CustomPage, "id" | "name" | "url" | "position"
  */
 export function eigeneSeiteZiel(seite: EigeneSeiteNav, modus: ModeId | null) {
   const url = seite.passesMode && modus ? withMode(seite.url, modus) : seite.url;
-  switch (seite.openMode) {
+  switch (seite.blocked ? "frame" : seite.openMode) {
     case "new_tab":
       return { to: url, externalTarget: "_blank", icon: "external" } as const;
     case "same_tab":
@@ -265,6 +303,12 @@ export function sichtbareNavSeiten({
       if (!navLinkSichtbar(link, { gesellschaft, bilanz, gbr, hatMitarbeiter, ausgeblendet: inhaber ? ausgeblendet : [] })) continue;
       seiten.push({ key: link.to, label: link.label, group: group.label, icon: link.icon, to: link.to, hinweis: group.hinweis });
     }
+  }
+  // Nach den Menüpunkten: Ohne Eingabe zeigt die Suche nur die ersten
+  for (const { unter, keywordsEinzelunternehmen, keywords, ...unterseite } of UNTERSEITEN) {
+    const menuepunkt = seiten.find((s) => s.to === unter);
+    const fachwoerter = keywordsEinzelunternehmen && !gesellschaft && !gbr ? `${keywords} ${keywordsEinzelunternehmen}` : keywords;
+    if (menuepunkt) seiten.push({ ...unterseite, keywords: fachwoerter, key: unterseite.to, group: menuepunkt.label, icon: menuepunkt.icon });
   }
   for (const seite of eigeneSeiten) {
     if (inhaber || vomBetreiber(seite)) seiten.push({ key: `seite-${seite.id}`, label: seite.name, group: "Eigene Seiten", ...eigeneSeiteZiel(seite, modus) });

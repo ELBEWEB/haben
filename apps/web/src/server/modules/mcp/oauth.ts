@@ -1,35 +1,34 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
 import { readBodyLimited } from "../../body-limit.ts";
-import { rateLimitKey } from "@speicherstadt/auth-security/ip";
-import { clientIp } from "../../client-ip.ts";
 import { withActor } from "../../db/actor.ts";
 import { db, schema } from "../../db/index.ts";
 import { env } from "../../env.ts";
+import { freshLogin } from "../../frische-anmeldung.ts";
+import { ohneEndSchraegstriche } from "../../pfad.ts";
 import { currentTokenOwners, tokenEvent } from "../../token-responsibility.ts";
 import { AUTH_METHODS, authenticateClient, findClient, hashSecret, OAuthError, registerClient, type OAuthClient } from "./oauth-clients.ts";
-import { redirectUriMatches } from "./oauth-redirect.ts";
-import { mcpEnabled, OAUTH_ACCESS_PREFIX } from "./tokens.ts";
+import { limited, resetOAuthRateLimit } from "./oauth-rate-limit.ts";
+import { allowedRedirectUri, redirectUriMatches } from "./oauth-redirect.ts";
+import { deleteUsedRefreshTokens, issueTokens, refresh } from "./oauth-refresh.ts";
+import { mcpEnabled, type TokenScope } from "./tokens.ts";
 
 /*
  * OAuth 2.1 für /api/mcp (#96, Stufe 2), damit Haben als Connector in claude.ai läuft: Metadaten (RFC 8414, RFC 9728),
  * Registrierung (RFC 7591, oauth-clients.ts), Autorisierungscode mit PKCE S256 und Refresh-Token mit Rotation.
  *
  * Eine Verbindung ist eine Zeile in mcp_tokens mit oauth_client_id: Aufrufprotokoll, Liste in den Einstellungen, Widerruf,
- * Verantwortliche und der Hauptschalter gelten damit wie für ein selbst angelegtes Token. Die Rechte sind immer nur
- * „haben:lesen“. Codes leben 60 Sekunden im Speicher (ein Prozess, wie das Rate-Limit), Tokens nur als SHA-256 in der Datenbank.
+ * Verantwortliche und der Hauptschalter gelten damit wie für ein selbst angelegtes Token. Jede Verbindung liest
+ * („haben:lesen“); weitere Rechte (OAUTH_EXTRA_SCOPES) wählt der Inhaber einzeln auf der Zustimmungsseite. Codes leben 60 Sekunden im Speicher (ein Prozess, wie das Rate-Limit), Tokens nur als SHA-256 in der Datenbank.
  * Ist der Zugang ausgeschaltet (ab Werk), gibt es den Weg nicht: jeder Endpunkt antwortet 404, auch die Zustimmungsseite.
  */
 
 export const OAUTH_SCOPE = "haben:lesen";
+/** Rechte, die der Inhaber beim Verbinden dazu geben kann; ohne sein Häkchen bekommt sie kein Client, auch wenn er danach fragt */
+export const OAUTH_EXTRA_SCOPES = ["haben:entwuerfe", "haben:bankabruf"] as const satisfies readonly TokenScope[];
+export type OAuthExtraScope = (typeof OAUTH_EXTRA_SCOPES)[number];
+const SCOPES_SUPPORTED: readonly TokenScope[] = [OAUTH_SCOPE, ...OAUTH_EXTRA_SCOPES];
 
-const REFRESH_PREFIX = "hbr_";
 const CODE_TTL_MS = 60_000;
-const ACCESS_TTL_S = 3600;
-/** Eine Verbindung bleibt, solange sie innerhalb von 30 Tagen genutzt wird; jede Erneuerung schiebt das Ende hinaus */
-const REFRESH_TTL_MS = 30 * 86_400_000;
-/** Automatische Ereignisse (Widerruf bei wiederverwendetem Refresh-Token) */
-const SYSTEM_ACTOR = "system:oauth";
 
 const baseUrl = () => new URL(env().BETTER_AUTH_URL).origin;
 export const mcpResourceUrl = () => `${baseUrl()}/api/mcp`;
@@ -40,7 +39,7 @@ export function protectedResourceMetadata() {
   return {
     resource: mcpResourceUrl(),
     authorization_servers: [baseUrl()],
-    scopes_supported: [OAUTH_SCOPE],
+    scopes_supported: SCOPES_SUPPORTED,
     bearer_methods_supported: ["header"],
     resource_name: "Haben",
   };
@@ -54,7 +53,7 @@ export function authorizationServerMetadata() {
     authorization_endpoint: `${base}/oauth/autorisieren`,
     token_endpoint: `${base}/api/oauth/token`,
     registration_endpoint: `${base}/api/oauth/register`,
-    scopes_supported: [OAUTH_SCOPE],
+    scopes_supported: SCOPES_SUPPORTED,
     response_types_supported: ["code"],
     response_modes_supported: ["query"],
     grant_types_supported: ["authorization_code", "refresh_token"],
@@ -94,19 +93,22 @@ const withQuery = (uri: string, params: Record<string, string | undefined>) => {
   return url.toString();
 };
 
-const sameResource = (value: string) => value.replace(/\/+$/, "") === mcpResourceUrl();
+const sameResource = (value: string) => ohneEndSchraegstriche(value) === mcpResourceUrl();
 
 /**
  * Prüft eine Anfrage an den Autorisierungs-Endpunkt (RFC 6749 4.1.1, OAuth 2.1). Erst wenn Client und Redirect-URI
- * (exakter Vergleich) stimmen, gehen weitere Fehler per Redirect an den Client zurück, sonst nur als Meldung an den Nutzer.
- * Unbekannte Rechte fallen weg; es gibt nur „haben:lesen“.
+ * (erlaubt und exakt wie registriert) stimmen, gehen weitere Fehler per Redirect an den Client zurück, sonst nur als
+ * Meldung an den Nutzer.
+ * Welche Rechte der Client in `scope` nennt, zählt nicht: Sie wählt der Inhaber, die Token-Antwort nennt die erteilten
+ * (RFC 6749 3.3).
  */
 export async function checkAuthorizeRequest(params: AuthorizeParams): Promise<AuthorizeCheck> {
   if (!(await mcpEnabled())) return { kind: "fehler", message: NOT_AVAILABLE };
   const client = params.client_id ? await findClient(params.client_id) : undefined;
   if (!client) return { kind: "fehler", message: "Dieser Client ist in Haben nicht registriert. Bitte die Verbindung im KI-Assistenten neu einrichten." };
   const redirectUri = params.redirect_uri ?? (client.redirectUris.length === 1 ? client.redirectUris[0] : undefined);
-  if (!redirectUri || !client.redirectUris.some((registered) => redirectUriMatches(registered, redirectUri)))
+  // allowedRedirectUri auch hier: Ein früher registrierter Client kann Adressen haben, die heute nicht mehr erlaubt sind
+  if (!redirectUri || !allowedRedirectUri(redirectUri) || !client.redirectUris.some((registered) => redirectUriMatches(registered, redirectUri)))
     return { kind: "fehler", message: "Die Rücksprungadresse passt nicht zum registrierten Client." };
   const back = (error: string, description: string) => ({
     kind: "zurueck" as const,
@@ -124,6 +126,7 @@ interface PendingCode {
   redirectUri: string;
   codeChallenge: string;
   userId: string;
+  scopes: TokenScope[];
   expiresAt: number;
 }
 
@@ -132,17 +135,8 @@ const codes = new Map<string, PendingCode>();
 
 export function resetOAuthStateForTests() {
   codes.clear();
-  hits.clear();
+  resetOAuthRateLimit();
 }
-
-/**
- * Zulassen nur mit frischer Anmeldung (#96): Jemand kann in seinem eigenen claude.ai-Konto diese Adresse eintragen und dem
- * Inhaber den Link schicken; ein Klick in einer alten, offenen Sitzung würde dann das fremde Konto verbinden. Gezählt wird
- * ab dem Anlegen der Sitzung, wie bei `freshAge` von Better Auth, das aber für alle Endpunkte gälte.
- */
-export const FRESH_LOGIN_MS = 5 * 60_000;
-
-export const freshLogin = (signedInAt: Date, now = Date.now()) => now - signedInAt.getTime() < FRESH_LOGIN_MS;
 
 /** Der Inhaber auf der Zustimmungsseite und wann er sich angemeldet hat */
 export interface ConsentOwner {
@@ -152,13 +146,21 @@ export interface ConsentOwner {
 
 /**
  * Entscheidung des Inhabers auf der Zustimmungsseite. Gibt die Adresse zurück, zu der der Browser weitergeht: mit Code bei
- * Zustimmung, mit access_denied bei Ablehnung.
+ * Zustimmung, mit access_denied bei Ablehnung. `extra` sind die Rechte, die er über das Lesen hinaus angehakt hat.
  */
-export async function decideAuthorization(params: AuthorizeParams, owner: ConsentOwner, approve: boolean, now = Date.now()): Promise<string> {
+export async function decideAuthorization(
+  params: AuthorizeParams,
+  owner: ConsentOwner,
+  approve: boolean,
+  extra: readonly OAuthExtraScope[] = [],
+  now = Date.now(),
+): Promise<string> {
   const check = await checkAuthorizeRequest(params);
   if (check.kind === "fehler") throw new OAuthError("invalid_request", check.message);
   if (check.kind === "zurueck") return check.url;
   if (!approve) return withQuery(check.redirectUri, { error: "access_denied", error_description: "Der Inhaber hat abgelehnt.", state: check.state });
+  // Jemand kann in seinem eigenen claude.ai-Konto diese Adresse eintragen und dem Inhaber den Link schicken; ein Klick in einer
+  // alten, offenen Sitzung würde dann das fremde Konto verbinden (#96)
   if (!freshLogin(owner.signedInAt, now)) throw new OAuthError("login_required", "Bitte für die Freigabe erneut anmelden.", 403);
   for (const [key, pending] of codes) if (pending.expiresAt <= now) codes.delete(key);
   const code = randomBytes(32).toString("base64url");
@@ -167,6 +169,7 @@ export async function decideAuthorization(params: AuthorizeParams, owner: Consen
     redirectUri: check.redirectUri,
     codeChallenge: check.codeChallenge,
     userId: owner.id,
+    scopes: SCOPES_SUPPORTED.filter((scope) => scope === OAUTH_SCOPE || extra.some((granted) => granted === scope)),
     expiresAt: now + CODE_TTL_MS,
   });
   return withQuery(check.redirectUri, { code, state: check.state, iss: baseUrl() });
@@ -175,22 +178,6 @@ export async function decideAuthorization(params: AuthorizeParams, owner: Consen
 /* ---------- Token-Endpunkt ---------- */
 
 const s256 = (verifier: string) => createHash("sha256").update(verifier).digest("base64url");
-
-function issueTokens(now: Date) {
-  const access = `${OAUTH_ACCESS_PREFIX}${randomBytes(32).toString("base64url")}`;
-  const refresh = `${REFRESH_PREFIX}${randomBytes(32).toString("base64url")}`;
-  return {
-    access,
-    refresh,
-    columns: {
-      tokenHash: hashSecret(access),
-      accessExpiresAt: new Date(now.getTime() + ACCESS_TTL_S * 1000),
-      refreshHash: hashSecret(refresh),
-      expiresAt: new Date(now.getTime() + REFRESH_TTL_MS),
-    },
-    response: { access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_S, refresh_token: refresh, scope: OAUTH_SCOPE },
-  };
-}
 
 async function exchangeCode(client: OAuthClient, form: URLSearchParams, now: Date) {
   const code = form.get("code") ?? "";
@@ -209,8 +196,9 @@ async function exchangeCode(client: OAuthClient, form: URLSearchParams, now: Dat
     throw new OAuthError("invalid_grant", "Code ungültig, abgelaufen oder schon benutzt.");
   if (!(await currentTokenOwners(db, now)).has(pending.userId)) throw new OAuthError("invalid_grant", "Die Zustimmung gilt nicht mehr.");
 
-  const tokens = issueTokens(now);
+  const tokens = issueTokens(now, pending.scopes);
   await withActor(pending.userId, async (tx) => {
+    await deleteUsedRefreshTokens(tx, now);
     const [created] = await tx
       .insert(schema.mcpTokens)
       .values({
@@ -219,7 +207,7 @@ async function exchangeCode(client: OAuthClient, form: URLSearchParams, now: Dat
         createdBy: pending.userId,
         responsibleId: pending.userId,
         prefix: "OAuth",
-        scopes: [OAUTH_SCOPE],
+        scopes: pending.scopes,
         createdAt: now,
         ...tokens.columns,
       })
@@ -227,57 +215,6 @@ async function exchangeCode(client: OAuthClient, form: URLSearchParams, now: Dat
     await tokenEvent(tx, pending.userId, "api", created!.id, "verbunden", pending.userId);
   });
   return tokens.response;
-}
-
-/**
- * Refresh mit Rotation (OAuth 2.1, 4.3.1): jedes Refresh-Token gilt einmal. Taucht ein schon getauschtes wieder auf, hat
- * jemand es kopiert; dann endet die ganze Verbindung.
- */
-async function refresh(client: OAuthClient, form: URLSearchParams, now: Date) {
-  const presented = hashSecret(form.get("refresh_token") ?? "");
-  const t = schema.mcpTokens;
-  const [row] = await db
-    .select()
-    .from(t)
-    .where(and(eq(t.refreshHash, presented), eq(t.oauthClientId, client.id)));
-  if (!row) {
-    const [reused] = await db
-      .select({ id: t.id, responsibleId: t.responsibleId })
-      .from(t)
-      .where(and(eq(t.previousRefreshHash, presented), eq(t.oauthClientId, client.id), isNull(t.revokedAt)));
-    if (reused)
-      await withActor(SYSTEM_ACTOR, async (tx) => {
-        await tx.update(t).set({ revokedAt: now }).where(eq(t.id, reused.id));
-        await tokenEvent(tx, SYSTEM_ACTOR, "api", reused.id, "widerrufen (Refresh-Token doppelt benutzt)", reused.responsibleId);
-      });
-    throw new OAuthError("invalid_grant", "Refresh-Token ungültig.");
-  }
-  const owners = await currentTokenOwners(db, now);
-  if (row.revokedAt || row.disabledAt || row.expiresAt <= now || !row.responsibleId || !owners.has(row.responsibleId))
-    throw new OAuthError("invalid_grant", "Die Verbindung gilt nicht mehr.");
-  const tokens = issueTokens(now);
-  // Nur tauschen, wenn noch niemand anderes mit demselben Refresh-Token schneller war
-  const [rotated] = await db
-    .update(t)
-    .set({ ...tokens.columns, previousRefreshHash: presented })
-    .where(and(eq(t.id, row.id), eq(t.refreshHash, presented)))
-    .returning({ id: t.id });
-  if (!rotated) throw new OAuthError("invalid_grant", "Refresh-Token ungültig.");
-  return tokens.response;
-}
-
-/* ---------- Rate-Limit je Adresse ---------- */
-
-const hits = new Map<string, number[]>();
-
-/** Gleitendes Fenster im Speicher je Client-Adresse (client-ip.ts), IPv6 je /64 wie bei Better Auth */
-function limited(request: Request, endpoint: string, max: number, windowMs: number, now = Date.now()): boolean {
-  const ip = rateLimitKey(clientIp(request) ?? "") ?? "unbekannt";
-  const key = `${endpoint}:${ip}`;
-  const recent = (hits.get(key) ?? []).filter((at) => at > now - windowMs);
-  recent.push(now);
-  hits.set(key, recent);
-  return recent.length > max;
 }
 
 /* ---------- HTTP ---------- */

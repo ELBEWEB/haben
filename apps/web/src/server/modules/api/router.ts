@@ -5,7 +5,7 @@ import { readBodyLimited } from "../../body-limit.ts";
 import { reportInternalError, userMessage } from "../../errors.ts";
 import { withLogComponent } from "../../log-kontext.ts";
 import { today } from "../../today.ts";
-import { authenticateMcp, hasScope, rateLimited, recordMcpCall, type McpAccess } from "../mcp/index.ts";
+import { authenticateMcp, hasScope, rateLimited, recordMcpCall, tokenActor, type McpAccess } from "../mcp/index.ts";
 import { fail, toResponse, type ApiRequest, type ApiResult } from "./http.ts";
 import { openApiDocument } from "./openapi.ts";
 import { API_ROUTES, routeScopes, type ApiRoute, type Multipart } from "./routes.ts";
@@ -60,14 +60,14 @@ async function readJson(request: Request): Promise<{ body: unknown } | { failure
   }
 }
 
+/** Mehr Felder hat kein Endpunkt; ein größeres Formular lehnt der Router ab, bevor er es auswertet */
+const MAX_FORM_FIELDS = 100;
+
 /** Felder eines Formulars als Objekt wie ein JSON-Body; ein mehrfach gesendetes Feld wird zur Liste, die das Schema ablehnt */
-function formFields(form: FormData): Record<string, unknown> {
-  return Object.fromEntries(
-    [...new Set(form.keys())].map((name) => {
-      const values = form.getAll(name);
-      return [name, values.length === 1 ? values[0] : values];
-    }),
-  );
+function formFields(entries: [string, string | File][]): Record<string, unknown> {
+  const groups = new Map<string, (string | File)[]>();
+  for (const [name, value] of entries) groups.set(name, [...(groups.get(name) ?? []), value]);
+  return Object.fromEntries([...groups].map(([name, values]) => [name, values.length === 1 ? values[0] : values]));
 }
 
 /** multipart/form-data für Datei-Uploads, mit der Grenze des Endpunkts statt der für JSON */
@@ -84,7 +84,9 @@ async function readMultipart(request: Request, { limit, fields }: Multipart): Pr
   const bytes = await readBodyLimited(request, limit);
   if (!bytes) return tooLarge();
   try {
-    return { body: formFields(await new Response(bytes, { headers: { "content-type": type } }).formData()) };
+    const entries = [...(await new Response(bytes, { headers: { "content-type": type } }).formData())];
+    if (entries.length > MAX_FORM_FIELDS) return { failure: fail("invalid_multipart", `Das Formular hat mehr als ${MAX_FORM_FIELDS} Felder.`) };
+    return { body: formFields(entries) };
   } catch {
     return { failure: fail("invalid_multipart", "Body ist kein gültiges multipart/form-data.") };
   }
@@ -107,14 +109,6 @@ async function runHandler(route: ApiRoute, request: ApiRequest): Promise<ApiResu
   }
 }
 
-/**
- * Akteur im Audit-Log: api:<Token-ID>:<Name>. Der Name ist frei wählbar und nicht eindeutig (etwa nach Widerruf und
- * Neuanlage); die ID steht vorn und hat feste Länge, so bleibt der Akteur eindeutig, auch wenn der Name einen Doppelpunkt
- * enthält. Über sie führt das Audit-Log von token_events zu Anlage, Verantwortlichem und Widerruf. Ältere Einträge mit
- * api:<Name> bleiben, wie sie sind (Hash-Kette).
- */
-const apiActor = (access: Pick<McpAccess, "tokenId" | "clientName">) => `api:${access.tokenId}:${access.clientName}`;
-
 /** Ab hier ist das Token gültig: Rate, Recht, Body, Handler */
 async function authorized(route: ApiRoute, access: McpAccess, params: Record<string, string>, request: Request, url: URL): Promise<ApiResult> {
   const scopes = routeScopes(route);
@@ -128,7 +122,7 @@ async function authorized(route: ApiRoute, access: McpAccess, params: Record<str
   if ("failure" in body) return body.failure;
   const run = () =>
     runHandler(route, {
-      actor: apiActor(access),
+      actor: tokenActor(access),
       tokenName: access.clientName,
       params,
       query: firstValues(url.searchParams),

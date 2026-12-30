@@ -55,7 +55,7 @@ describe.skipIf(!testDatabaseUrl)("Vormerkung am ersten Tag des Abrufs, #306 (Po
       if (url.pathname === "/sessions" && method === "POST")
         return json({
           session_id: "sess-1",
-          access: { valid_until: "2027-12-31T00:00:00Z" },
+          access: { valid_until: new Date(Date.now() + 365 * 86_400_000).toISOString() },
           accounts: [{ uid: "uid-x", account_id: { iban: IBAN }, identification_hash: "hash-x", name: "Geschäftskonto", currency: "EUR" }],
         });
       if (url.pathname.endsWith("/balances")) return json({ balances: [] });
@@ -63,7 +63,7 @@ describe.skipIf(!testDatabaseUrl)("Vormerkung am ersten Tag des Abrufs, #306 (Po
         const from = url.searchParams.get("date_from")!;
         const to = url.searchParams.get("date_to")!;
         // Wie manche Banken ohne frische Anmeldung (siehe syncConnection): höchstens 90 Tage zurück
-        if (from < tag(to, -90)) return json({ message: "Wrong transactions period requested" }, 422);
+        if (from < tag(to, -90)) return json({ error: "WRONG_TRANSACTIONS_PERIOD", message: "Wrong transactions period requested" }, 422);
         return json({ transactions: umsaetze.filter((t) => t.booking_date >= from && t.booking_date <= to), continuation_key: null });
       }
       return json({ message: "unbekannt" }, 404);

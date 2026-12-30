@@ -134,12 +134,15 @@ interface RateLine extends DiscountableLine {
   taxRate: BasisPoints;
   /** Abzugsposition einer Schlussrechnung: zählt nicht zur Grundlage des Gesamtrabatts */
   deductionOf?: string | null | undefined;
+  /** Kaution (kaution.ts): ebenso */
+  kaution?: boolean | null | undefined;
 }
 
-/** Rabattierbare Summe je Satz (absteigend nach Satz), ohne Abzüge der Schlussrechnung */
+/** Rabattierbare Summe je Satz (absteigend nach Satz), ohne Abzüge der Schlussrechnung und ohne Kaution */
 export function discountBasis(lines: RateLine[]): Map<BasisPoints, Cents> {
   const basis = new Map<BasisPoints, Cents>();
   for (const line of lines) {
+    if (line.kaution) continue;
     const current = basis.get(line.taxRate) ?? 0;
     basis.set(line.taxRate, current + (line.deductionOf ? 0 : discountedLineAmount(line)));
   }
@@ -162,6 +165,23 @@ export function splitDocumentDiscount(lines: RateLine[], discount: Discount | nu
     rates.map((rate) => basis.get(rate)!),
   );
   return new Map(rates.map((rate, i) => [rate, shares[i]!]));
+}
+
+/** Anteil des Gesamtrabatts an einer rabattierbaren Position: amount / basis */
+export interface DocumentDiscountShare {
+  amount: number;
+  basis: number;
+}
+
+/**
+ * Der Gesamtrabatt trifft jede rabattierbare Position gleich, auch über mehrere Steuersätze (splitDocumentDiscount). Er
+ * mindert das Entgelt (§ 10 Abs. 1 Satz 2 UStG) und den Umsatzerlös (§ 277 Abs. 1 HGB); für Kostenstellen gibt es keine Vorgabe.
+ */
+export function documentDiscountShare(lines: RateLine[], discount: Discount | null | undefined): DocumentDiscountShare | undefined {
+  if (!discount) return undefined;
+  if (discount.kind === "prozent") return { amount: discount.value, basis: 10_000 };
+  const basis = [...discountBasis(lines).values()].reduce((sum, amount) => sum + amount, 0);
+  return basis === 0 ? undefined : { amount: discount.value, basis };
 }
 
 /**
@@ -228,7 +248,7 @@ interface StoredLine extends RateLine {
 export function documentAllowances(lines: StoredLine[], totals: InvoiceTotals, priceMode: PriceMode): DocumentAllowance[] {
   const basis = discountBasis(lines);
   return totals.taxes.flatMap((t) => {
-    const ofRate = lines.filter((l) => l.taxRate === t.rate);
+    const ofRate = lines.filter((l) => l.taxRate === t.rate && !l.kaution);
     const net = ofRate.reduce((s, l) => s + l.net, 0) - t.base;
     const priced = ofRate.reduce((s, l) => s + discountedLineAmount(l), 0);
     const amount = priceMode === "netto" ? net : priced - (t.base + t.tax);

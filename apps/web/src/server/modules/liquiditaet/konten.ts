@@ -35,18 +35,30 @@ export interface Kontostaende {
   konten: Kontostand[];
   /** Summe der Konten im Bestand mit bekanntem Stand */
   bestand: Cents;
+  /** IDs der Konten, aus deren bekanntem Stand `bestand` besteht */
+  bestandIds: string[];
   /** Summe der Rücklagekonten, nur ausgewiesen */
   ruecklage: Cents;
   /** Mindestens ein Konto im Bestand außer den Kreditkarten hat einen Stand; sonst ist der Startwert 0 € nur geraten und der Mindestbestand warnt nicht */
   bekannt: boolean;
 }
 
+/** Zählt zum Startstand der Vorschau: alle Konten außer Rücklagen */
+const imBestand = (k: Pick<Kontostand, "zweck">): boolean => k.zweck !== "ruecklage";
+
+type Konto = Awaited<ReturnType<typeof listAccounts>>[number];
+
+/** Stand des Kontos und der Tag des letzten Imports, zu dem er gehört; null, wo keiner bekannt ist */
+export const kontoStand = (a: Konto): { stand: Cents | null; datum: string | null } => ({
+  stand: a.purpose === "zahlungsdienstleister" ? a.providerBalance : bankkontoStand(a),
+  datum: a.lastImport?.periodTo ?? null,
+});
+
 export async function kontostaende(heute: string): Promise<Kontostaende> {
   // Ein stillgelegtes Konto (#2899) ist aufgelöst: Sein Stand bleibt alt und gehört nicht mehr zum Bestand
   const accounts = (await listAccounts()).filter((a) => a.purpose !== "privat" && !a.closedOn);
   const konten = accounts.map((a): Kontostand => {
-    const datum = a.lastImport?.periodTo ?? null;
-    const stand = a.purpose === "zahlungsdienstleister" ? a.providerBalance : bankkontoStand(a);
+    const { stand, datum } = kontoStand(a);
     return {
       id: a.id,
       name: a.name,
@@ -59,19 +71,16 @@ export async function kontostaende(heute: string): Promise<Kontostaende> {
     };
   });
   const summe = (liste: Kontostand[]) => liste.reduce((s, k) => s + (k.stand ?? 0), 0);
-  const imBestand = konten.filter((k) => k.zweck !== "ruecklage");
+  // Ein Zahlungsdienstleister ohne Umsätze und Anfangsbestand steht mit 0 € da, kennt aber so wenig einen Stand wie eine Datei ohne Saldo
+  const imBestandBekannt = accounts.filter(
+    (a, i) => imBestand(konten[i]!) && konten[i]!.stand !== null && (a.purpose !== "zahlungsdienstleister" || a.hasTransactions || a.providerOpening !== null),
+  );
   return {
     konten,
-    bestand: summe(imBestand),
-    ruecklage: summe(konten.filter((k) => k.zweck === "ruecklage")),
-    // Ein Zahlungsdienstleister ohne Umsätze und Anfangsbestand steht mit 0 € da, kennt aber so wenig einen Stand wie eine Datei ohne Saldo
-    bekannt: accounts.some(
-      (a, i) =>
-        a.purpose !== "ruecklage" &&
-        a.purpose !== "kreditkarte" &&
-        konten[i]!.stand !== null &&
-        (a.purpose !== "zahlungsdienstleister" || a.hasTransactions || a.providerOpening !== null),
-    ),
+    bestand: summe(konten.filter(imBestand)),
+    bestandIds: imBestandBekannt.map((a) => a.id),
+    ruecklage: summe(konten.filter((k) => !imBestand(k))),
+    bekannt: imBestandBekannt.some((a) => a.purpose !== "kreditkarte"),
   };
 }
 

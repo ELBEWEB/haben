@@ -1,4 +1,6 @@
 import {
+  arbeitskostenFelder,
+  arbeitskostenImBeleg,
   customerNumberProblem,
   describeExchangeRate,
   discountFromColumns,
@@ -8,13 +10,17 @@ import {
   legalInfo,
   UNITS,
   usesCustomerNumber,
+  type Cents,
   type InvoiceTotals,
 } from "@haben/core";
+import { invoiceTitle as titelNachArt } from "../../../lib/invoice.ts";
 import { land } from "../../../lib/land.ts";
-import type { Buyer, DirectDebit, InvoiceDocument, InvoiceFormat, Seller } from "@haben/dokumente";
+import type { Buyer, DirectDebit, InvoiceDocument, InvoiceDocumentLine, InvoiceFormat, Seller } from "@haben/dokumente";
 import { eq } from "drizzle-orm";
+import type { z } from "zod";
 import { schema, type Db, type Tx } from "../../db/index.ts";
 import { loadBankverbindung, markenprofilFuerBeleg, type Company, type Contact, type ProfilFuerBeleg } from "../stammdaten/index.ts";
+import type { invoiceDraftLineSchema } from "./draft-line.ts";
 import type { Invoice, InvoiceLine } from "./invoices.ts";
 import { paidPaymentOf } from "./lastschrift.ts";
 import { documentReferences } from "./order-references.ts";
@@ -23,10 +29,8 @@ import { documentDeliveryAddress } from "./delivery-address.ts";
 /* Beleg einer Rechnung für PDF und XML: Titel, Verkäufer, Käufer samt Kundennummer, Positionen und Rabatte */
 
 /** Titel je Rechnung, auch für Buchungstext und E-Mail */
-export function invoiceTitle(invoice: Pick<Invoice, "kind" | "variant">): string {
-  if (invoice.kind === "rechnung" && invoice.variant) return { abschlag: "Abschlagsrechnung", schluss: "Schlussrechnung" }[invoice.variant];
-  return { rechnung: "Rechnung", storno: "Stornorechnung", korrektur: "Rechnungskorrektur" }[invoice.kind];
-}
+export const invoiceTitle = (invoice: Pick<Invoice, "kind" | "variant" | "documentType">): string =>
+  titelNachArt(invoice.kind, invoice.variant, invoice.documentType);
 
 /** Zahlungskonto des Belegs statt des Standards aus den Firmendaten (#1887), nur die Felder des Kontos */
 type SellerBank = Pick<Company, "iban" | "bic" | "bank" | "kontoinhaber">;
@@ -137,9 +141,9 @@ export function withCurrentSeller(seller: Seller, company: Company): Seller {
 /**
  * Käufer eines festgeschriebenen Belegs in einem neuen Brief: Name und Anschrift des Kontakts von heute, samt Adresszusatz
  * (#914) und Anrede (#3847), Ansprechpartner und Kundennummer bleiben wie auf dem Beleg. Fehlt der Kontakt, gilt der Käufer
- * des Belegs.
+ * des Belegs. Die Kundenart (#781) hält nur das Angebot fest.
  */
-export async function withCurrentBuyer(q: Db | Tx, buyer: Buyer, contactId: string | null): Promise<Buyer> {
+export async function withCurrentBuyer(q: Db | Tx, { kundenart: _kundenart, ...buyer }: Buyer, contactId: string | null): Promise<Buyer> {
   const [contact] = contactId ? await q.select().from(schema.contacts).where(eq(schema.contacts.id, contactId)) : [];
   if (!contact) return buyer;
   const { name, adresszusatz, strasse, plz, ort, land, vatTerritory, anrede } = contact;
@@ -189,7 +193,7 @@ export function documentFor(
   seller: Seller,
   buyer: Buyer,
   number: string,
-  corrects: { number: string; issueDate: string } | null,
+  corrects: InvoiceDocument["corrects"] | null,
   deducted: NonNullable<InvoiceDocument["deducted"]> = [],
   directDebit?: DirectDebit,
   /** Codes eigener Einheiten (#748) aus loadUnitCodes; feste Einheiten brauchen keinen */
@@ -234,7 +238,8 @@ export function documentFor(
       net: line.net,
       ...lineDiscountOf(line),
       ...(line.deductionOf ? { deductionOf: line.deductionOf } : {}),
-      ...(line.arbeitskosten ? { arbeitskosten: true } : {}),
+      ...(line.kaution ? { kaution: true } : {}),
+      ...arbeitskostenImBeleg(arbeitskostenFelder(line)),
       ...lineLayoutOf(line),
     })),
     totals,
@@ -274,6 +279,30 @@ export function lineLayoutOf(line: { heading?: string; textAfter?: string | null
   };
 }
 
+/**
+ * Eingegebene Positionen im Beleg, für Belege ohne gespeicherten Entwurf (Auftragsbestätigung, Gutschrift). Wie quoteDocumentFor:
+ * leere Angaben fehlen im Beleg, Überschrift, Zwischensumme und ausgeblendeter Preis über lineLayoutOf (#2084)
+ */
+export function enteredLines(
+  lines: readonly Omit<z.output<typeof invoiceDraftLineSchema>, "kost1Id" | "kost2Id">[],
+  nets: readonly Cents[],
+): InvoiceDocumentLine[] {
+  return lines.map((line, index) => ({
+    position: index + 1,
+    description: line.description,
+    ...(line.detail ? { detail: line.detail } : {}),
+    ...(line.itemNumber ? { itemNumber: line.itemNumber } : {}),
+    quantity: line.quantity,
+    unit: line.unit,
+    unitPrice: line.unitPrice,
+    taxRate: line.taxRate,
+    net: nets[index]!,
+    ...(line.discount ? { discount: line.discount } : {}),
+    ...arbeitskostenImBeleg(line),
+    ...lineLayoutOf(line),
+  }));
+}
+
 /** Gesamtrabatt einer gespeicherten Rechnung oder eines Angebots */
 export function invoiceDiscountOf(invoice: { discountPercent: number | null; discountAmount: number | null }) {
   const discount = discountFromColumns(invoice.discountPercent, invoice.discountAmount);
@@ -293,19 +322,4 @@ export function buyerIssues(format: string, contact: Contact | null, corrects: {
     if (problem) issues.push(problem.replace(/\.$/, ""));
   }
   return issues;
-}
-
-/**
- * Käufer für das Festschreiben: bei Storno und Korrektur der festgeschriebene des Originals. {KUNDENNR} im gemeinsamen
- * Kreis nimmt die Kundennummer des Originals, solange sie taugt, sonst die heutige des Kontakts; im Kundenkreis gehört
- * die Nummer zum Kreis und trägt immer die heutige des Kontakts (#1426).
- */
-export function numberedBuyer(original: Buyer | null, contact: Contact, ansprechpartner: Buyer["ansprechpartner"], format: string, kundenkreis = false): Buyer {
-  const buyer = original ?? buyerFrom(contact, ansprechpartner);
-  const kundennummer = usesCustomerNumber(format)
-    ? kundenkreis
-      ? (contact.kundennummer ?? undefined)
-      : effectiveCustomerNumber(original, contact)
-    : buyer.kundennummer;
-  return kundennummer && kundennummer !== buyer.kundennummer ? { ...buyer, kundennummer } : buyer;
 }

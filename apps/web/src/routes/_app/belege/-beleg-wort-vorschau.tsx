@@ -1,4 +1,4 @@
-import { formatTaxRate } from "@haben/core";
+import { formatTaxRate, ohneUnsichtbares } from "@haben/core";
 import { type RefObject, useEffect, useState } from "react";
 import { BelegVorschau } from "../../../components/BelegVorschau.tsx";
 import { Field } from "../../../components/Field.tsx";
@@ -8,11 +8,19 @@ import type { Detail } from "./-beleg-vorschau.tsx";
 import { gewaehltesZiel, type WortZiel } from "./-beleg-wort.ts";
 
 /**
- * Die Vorschau eines offenen PDF-Belegs: Ein angeklicktes Wort wandert in das Feld, das unter der Vorschau gewählt ist (#2289).
+ * Die Vorschau eines offenen PDF-Belegs: Ein angeklicktes oder mit der Tastatur gewähltes Wort wandert in das Feld, das über den Seiten gewählt ist (#2289).
  * `saetze` sind die Steuersätze des Formulars; nur für sie gibt es ein Feld „Umsatzsteuer laut Beleg“.
  * Gesperrte Belege zeigen die Vorschau ohne Wahl.
  */
-export function BelegWortVorschau({ beleg, saetze, api }: { beleg: Detail["document"]; saetze: readonly number[]; api: RefObject<BelegFormApi | null> }) {
+export function BelegWortVorschau({
+  beleg,
+  saetze,
+  api,
+}: {
+  beleg: Detail["document"] & { eRechnung: boolean };
+  saetze: readonly number[];
+  api: RefObject<BelegFormApi | null>;
+}) {
   const [gewaehlt, setZiel] = useState<WortZiel>("nummer");
   const [stand, setStand] = useState<string | null>(null);
   const optionen = [
@@ -35,7 +43,8 @@ export function BelegWortVorschau({ beleg, saetze, api }: { beleg: Detail["docum
       beleg={beleg}
       onWort={(wort) => {
         const eingetragen = api.current?.einfuegen(ziel, wort.text) ?? false;
-        setStand(eingetragen ? `„${wort.text}“ steht in ${bezeichnung}.` : `„${wort.text}“ lässt sich in ${bezeichnung} nicht übernehmen.`);
+        const text = ohneUnsichtbares(wort.text);
+        setStand(eingetragen ? `„${text}“ steht in ${bezeichnung}.` : `„${text}“ lässt sich in ${bezeichnung} nicht übernehmen.`);
       }}
       wahl={
         <div className="beleg-wort-wahl">

@@ -1,3 +1,4 @@
+import { type Belegart, belegartWorte } from "@haben/core";
 import { formatSize } from "../lib/format.ts";
 import { UploadButton } from "./UploadButton.tsx";
 
@@ -31,6 +32,8 @@ export async function uploadPendingAttachments(
 
 /** Zusätzliche Anhänge des Belegs zur Auswahl (#272, #415); bei Rechnungen lassen sich hier auch neue PDFs nachreichen */
 export function ZusatzAnhaenge({
+  art,
+  titel = "Zusätzliche Anhänge mitsenden",
   anhaenge,
   gewaehlt,
   onGewaehlt,
@@ -39,7 +42,10 @@ export function ZusatzAnhaenge({
   onAddFiles,
   onRemovePending,
   busy,
+  planned = false,
 }: {
+  art?: Belegart;
+  titel?: string;
   anhaenge: { id: string; filename: string }[];
   gewaehlt: string[];
   onGewaehlt: (ids: string[]) => void;
@@ -48,12 +54,14 @@ export function ZusatzAnhaenge({
   onAddFiles: (files: File[]) => void;
   onRemovePending: (index: number) => void;
   busy: boolean;
+  /** Ein Termin ist gewählt (#4062) */
+  planned?: boolean;
 }) {
   if (anhaenge.length === 0 && !canAdd) return null;
   return (
     <fieldset className="stack" style={{ gap: 8, border: 0, margin: 0, padding: 0 }}>
       <legend className="small" style={{ padding: 0, marginBottom: 4 }}>
-        Zusätzliche Anhänge mitsenden
+        {titel}
       </legend>
       {anhaenge.map((a) => (
         <label key={a.id} className="checkbox" style={{ overflowWrap: "anywhere" }}>
@@ -99,7 +107,9 @@ export function ZusatzAnhaenge({
             </UploadButton>
           </div>
           <p className="small muted" style={{ margin: 0 }}>
-            Neu ausgewählte PDFs werden beim Senden dauerhaft an der Rechnung gespeichert.
+            {planned
+              ? `Neu ausgewählte PDFs werden beim Planen dauerhaft an der ${belegartWorte(art).wort} gespeichert, auch wenn du den Versand zurücknimmst.`
+              : `Neu ausgewählte PDFs werden beim Senden dauerhaft an der ${belegartWorte(art).wort} gespeichert.`}
           </p>
         </>
       )}

@@ -143,7 +143,8 @@ describe.skipIf(!testDatabaseUrl)("Liquiditätsvorschau: Konten und offene Poste
           sicherheit: "geschaetzt",
           ueberfaellig: true,
           faellig: "2026-11-16",
-          ...(ist ? { steuer: { betrag: 19_000, datum: "2026-11-23" } } : {}),
+          ...(ist ? { steuer: { betrag: 19_000, datum: "2026-11-23", mitZahlung: true } } : {}),
+          kunde: { id: contactId, name: "Nordwerk Software GmbH" },
         },
         {
           datum: "2026-11-30",
@@ -152,7 +153,8 @@ describe.skipIf(!testDatabaseUrl)("Liquiditätsvorschau: Konten und offene Poste
           text: `${teilweise.number} · Nordwerk Software GmbH`,
           quelle: { art: "rechnung", id: teilweise.id },
           sicherheit: "erwartet",
-          ...(ist ? { steuer: { betrag: 19_000, datum: "2026-11-30" } } : {}),
+          ...(ist ? { steuer: { betrag: 19_000, datum: "2026-11-30", mitZahlung: true } } : {}),
+          kunde: { id: contactId, name: "Nordwerk Software GmbH" },
         },
         { datum: "2026-11-25", betrag: 11_900, richtung: "aus", text: "B-1 · Telekom", quelle: { art: "beleg", id: telekom }, sicherheit: "fest" },
       ]);
@@ -175,6 +177,8 @@ describe.skipIf(!testDatabaseUrl)("Liquiditätsvorschau: Konten und offene Poste
     for (const ueberfaellige of [true, false]) {
       const posten = await offene.offenePostenPosten(k, { ueberfaellige });
       expect(posten.map((p) => [p.betrag, p.richtung])).toEqual([[119_000, "aus"]]);
+      // Ein Szenario verschiebt Zahlungen des Kunden, nicht die Erstattung an ihn (#2539)
+      expect(posten[0]).not.toHaveProperty("kunde");
     }
   }, 30_000);
 
@@ -221,8 +225,11 @@ describe.skipIf(!testDatabaseUrl)("Liquiditätsvorschau: Konten und offene Poste
       const posten = await offene.offenePostenPosten(k, { ueberfaellige: true });
       const mit = posten.find((p) => p.quelle.id === neu.id)!;
       expect(mit).toMatchObject({ datum: "2026-03-11", zahlungsverhalten: { faellig: "2026-02-27", tage: 12 } });
-      if (versteuerung === "ist") expect(mit.steuer).toEqual({ betrag: 19_000, datum: "2026-03-11" });
+      if (versteuerung === "ist") expect(mit.steuer).toEqual({ betrag: 19_000, datum: "2026-03-11", mitZahlung: true });
       else expect(mit.steuer).toBeUndefined();
+      // Ein Szenario verschiebt, was der Kunde überweist, nicht was man selbst einzieht (#2539)
+      expect(mit.kunde).toEqual({ id: contactId, name: "Nordwerk Software GmbH" });
+      expect(posten.find((p) => p.quelle.id === lastschrift.id)!.kunde).toBeUndefined();
 
       const ls = posten.find((p) => p.quelle.id === lastschrift.id)!;
       expect(ls).toMatchObject({ datum: "2026-02-27" });
@@ -259,6 +266,28 @@ describe.skipIf(!testDatabaseUrl)("Liquiditätsvorschau: Konten und offene Poste
     },
     60_000,
   );
+
+  it("Ratenzahlung: jede offene Rate zu ihrem Termin, ohne den Aufschlag aus dem Zahlungsverhalten (#4065)", async () => {
+    await firma(sql, { kontenrahmen: "SKR03", versteuerung: "ist" });
+    const contactId = await kunde(contacts);
+    const r = await rechnung(contactId, 100_000, "2026-01-02");
+    const installments = [
+      { dueDate: "2026-02-10", amount: 59_500 },
+      { dueDate: "2026-03-10", amount: 59_500 },
+    ];
+    await invoices.ratenzahlungVereinbaren(ACTOR, { invoiceId: r.id, installments }, "2026-01-20");
+
+    // Der Kunde zahlt sonst 12 Tage zu spät; vereinbart sind die Raten trotzdem zum Termin
+    const k = await kontext.ladeKontext("2026-02-02", "13w");
+    const posten = await offene.offenePostenPosten(k, { ueberfaellige: true });
+    expect(posten.map((p) => [p.datum, p.betrag, p.steuer?.betrag, p.sicherheit])).toEqual([
+      ["2026-02-10", 59_500, 9_500, "erwartet"],
+      ["2026-03-10", 59_500, 9_500, "erwartet"],
+    ]);
+    expect(posten[0]!.text).toContain("Rate 1 von 2");
+    expect(offene.zahltErfahrungsgemaess({ open: 59_500, rate: { nr: 1, von: 2 } }, 12)).toBeUndefined();
+    expect(offene.zahltErfahrungsgemaess({ open: 59_500 }, 12)).toBe(12);
+  });
 
   it("Zahlungsverhalten: länger als 12 Monate zurückliegende Zahlungen zählen nicht für den Median (#2759)", async () => {
     await firma(sql, { kontenrahmen: "SKR03", versteuerung: "ist" });

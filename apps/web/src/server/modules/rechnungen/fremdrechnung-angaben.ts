@@ -1,15 +1,16 @@
-import { TAX_TREATMENT_KEYS, TAX_TREATMENTS } from "@haben/core";
+import { belegartWorte, TAX_TREATMENT_KEYS, TAX_TREATMENTS } from "@haben/core";
 import { z } from "zod";
 import { kennungAngabe } from "../kostenstellen/index.ts";
 import type { ForeignInvoiceProposal } from "./fremdrechnung.ts";
 import { fremdNummerSchema } from "./fremdsystem.ts";
 import { fremdReferenzAngaben, referenzenMitAngaben } from "./fremdrechnung-referenzen.ts";
+import { euConsumerSchema } from "./tax-details.ts";
 
 /*
  * Angaben, die ein Fremdsystem mit einer Ausgangsrechnung über die REST-API mitschickt (#297). Sie füllen das Formular zum
  * Übernehmen vor; gebucht wird erst, wenn der Nutzer es bestätigt, mit denselben Prüfungen wie beim Upload. Steckt in der Datei
- * eine E-Rechnung, gilt sie, und jede Abweichung der Angaben steht als Hinweis da (#104). Ein Storno kommt nur aus der
- * E-Rechnung, ohne Angaben.
+ * eine E-Rechnung, gilt sie, und jede Abweichung der Angaben steht als Hinweis da (#104). Nur `art: "gutschrift"` zählt auch
+ * bei einer E-Rechnung vom Typ 380 (#3744). Ein Storno kommt nur aus der E-Rechnung, ohne Angaben.
  */
 
 const cents = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
@@ -72,6 +73,7 @@ export const foreignInvoiceAngabenSchema = z.strictObject({
     .optional()
     .describe("Netto und Steuer je Steuersatz, wie auf der Rechnung ausgewiesen, jeden Satz einmal"),
   assetDisposal: z.boolean().optional().describe("Verkauf aus dem Anlagevermögen: Der Erlös zählt in der EÜR in Zeile 19"),
+  euConsumer: euConsumerSchema.optional(),
   kost1: kostenstelle("KOST1"),
   kost2: kostenstelle("KOST2"),
   ...fremdReferenzAngaben,
@@ -102,7 +104,7 @@ function abweichungen(xml: ForeignInvoiceProposal, angaben: ForeignInvoiceAngabe
   const hinweise: string[] = [];
   if (angaben.number !== undefined && angaben.number !== xml.number) hinweise.push(gilt("Nummer", angaben.number, xml.number));
   if (angaben.issueDate !== undefined && angaben.issueDate !== xml.issueDate)
-    hinweise.push(gilt("Rechnungsdatum", datum(angaben.issueDate), datum(xml.issueDate)));
+    hinweise.push(gilt(belegartWorte(xml.art).datum, datum(angaben.issueDate), datum(xml.issueDate)));
   if (!ohneFaelligkeit && angaben.dueDate !== undefined && angaben.dueDate !== xml.dueDate)
     hinweise.push(gilt("Fälligkeit", datum(angaben.dueDate), datum(xml.dueDate)));
   const mitZeitraum = xml.serviceFrom !== null || xml.serviceTo !== null;
@@ -123,7 +125,8 @@ function abweichungen(xml: ForeignInvoiceProposal, angaben: ForeignInvoiceAngabe
  * Abweichungen stehen als Hinweise da. Was die E-Rechnung nicht nennt, füllen die Angaben: Bestell-, Auftragsnummer und
  * Verwendungszweck (#2554), die Fälligkeit (BT-9 ist nach EN 16931 optional; `ohneFaelligkeit`: Haben hat sie nur
  * errechnet), den Leistungszeitraum (BT-72, BG-14), bei Soll entscheidend für den Monat der Steuer (§ 13 Abs. 1 Nr. 1 a
- * UStG), den Kunden, wenn keiner zur Datei passt, und den Verkauf aus dem Anlagevermögen (#2873).
+ * UStG), den Kunden, wenn keiner zur Datei passt, den Verkauf aus dem Anlagevermögen (#2873) und den Privatkunden im
+ * EU-Ausland (#3656).
  */
 export function mitAngaben(
   proposal: ForeignInvoiceProposal,
@@ -143,6 +146,7 @@ export function mitAngaben(
       serviceTo: ohneZeitraum ? (angaben.serviceTo ?? null) : proposal.serviceTo,
       contactId: proposal.contactId ?? angaben.contactId ?? null,
       assetDisposal: angaben.assetDisposal ?? proposal.assetDisposal,
+      euConsumer: angaben.euConsumer,
       // Eine E-Rechnung nennt keine Anschrift (BT-44/BT-48); die Angaben ergänzen sie für den Dialog
       buyerContact: proposal.buyerContact || angaben.buyerContact ? { ...proposal.buyerContact, ...angaben.buyerContact } : null,
       warnings: [...proposal.warnings, ...abweichungen(proposal, angaben, ohneFaelligkeit), ...hinweise],

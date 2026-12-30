@@ -1,13 +1,15 @@
+import { type Belegart, belegartWorte } from "@haben/core";
 import { useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { type ReactNode, useId, useState } from "react";
+import { useId, useState } from "react";
 import type { EntwurfsStand, LieferscheinBezug } from "./invoice-editor-types.ts";
 import { errorMessage, formatSize } from "../lib/format.ts";
 import { attachDeliveryNoteFn, removeInvoiceAttachmentFn, uploadInvoiceAttachments, type AttachmentKind } from "../server/functions/invoice-attachments.ts";
 import type { InvoiceDeliveryNote } from "../server/modules/rechnungen/index.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
-import { type Aufklappen, EinklappAbschnitt } from "./firma/EinklappAbschnitt.tsx";
+import type { Aufklappen } from "./firma/EinklappAbschnitt.tsx";
 import { anhaengeKurz } from "./invoice-editor-abschnitte.ts";
+import { KarteOderAbschnitt } from "./KarteOderAbschnitt.tsx";
 import { LieferscheinAuswahl } from "./LieferscheinAuswahl.tsx";
 import { UploadButton } from "./UploadButton.tsx";
 import { NewTabLink } from "./NewTabLink.tsx";
@@ -23,16 +25,17 @@ type Message = { tone: "ok" | "info" | "danger"; text: string };
 const ENTWURF_ENTFERNEN =
   "Der Anhang verschwindet aus diesem Entwurf. Nutzt sonst nichts die Datei, wird sie aus Haben gelöscht; hast du sie nur hier, lade sie vorher herunter.";
 
+const VORLAGE_ENTFERNEN =
+  "Neue Rechnungen bekommen die Datei dann nicht mehr, bestehende behalten sie. Nutzt sonst nichts die Datei, wird sie aus Haben gelöscht; hast du sie nur hier, lade sie vorher herunter.";
+
 /** Was sich je Belegart unterscheidet: Download-Route und Wortlaut */
 const KINDS = {
   rechnung: {
     heading: "Anhänge",
     empty: "Keine zusätzlichen Anhänge.",
     href: "/api/rechnungsanhang",
-    owner: "dieser Rechnung",
     removeHint: ENTWURF_ENTFERNEN,
     examples: "Etwa Lieferscheine, Stundenzettel oder Leistungsnachweise",
-    locked: "Mit der Rechnung festgeschrieben.",
     lockHint:
       "Mit dem Festschreiben werden die Anhänge zusammen mit der Rechnung gesperrt. Das Rechnungsbild bleibt unverändert; ins XML kommen sie mit „Anhänge in die E-Rechnung“ unter „Rechnungsart, E-Rechnung und Sprache“.",
   },
@@ -45,6 +48,27 @@ const KINDS = {
     examples: "Etwa AGB, Widerrufsbelehrung oder eine Leistungsbeschreibung",
     locked: "Mit dem Angebot festgeschrieben.",
     lockHint: "Mit dem Festschreiben werden die Anhänge zusammen mit dem Angebot gesperrt; das PDF des Angebots bleibt unverändert.",
+  },
+  vorlage: {
+    heading: "Anhänge an jeder Rechnung",
+    empty: "Keine Anhänge für jede Rechnung.",
+    href: "/api/vorlagenanhang",
+    owner: "dieser Vorlage",
+    removeHint: VORLAGE_ENTFERNEN,
+    examples: "Etwa AGB oder eine Leistungsbeschreibung",
+    locked: "",
+    lockHint: "Jede neue Rechnung bekommt sie als Anhänge. Verschickt Haben die Rechnung am Termin per E-Mail, gehen sie mit.",
+  },
+  "vorlage-naechste": {
+    heading: "Anhänge an der nächsten Rechnung",
+    empty: "Keine Anhänge für die nächste Rechnung.",
+    href: "/api/vorlagenanhang",
+    owner: "dieser Vorlage",
+    removeHint: VORLAGE_ENTFERNEN,
+    examples: "Etwa der Leistungsnachweis des Monats",
+    locked: "",
+    lockHint:
+      "Nur die nächste Rechnung bekommt sie; danach stehen sie nicht mehr an der Vorlage. Verschickt Haben die Rechnung am Termin per E-Mail, gehen sie mit.",
   },
   standard: {
     heading: "Standardanhänge für Angebote",
@@ -60,14 +84,15 @@ const KINDS = {
 } as const;
 
 /**
- * Zusätzliche PDF-Anhänge einer Rechnung (#272) oder eines Angebots (#415), dazu die Standardanhänge für Angebote in
- * den Einstellungen. Im Entwurf hinzufügen und entfernen, nach dem Festschreiben nur noch ansehen und herunterladen. Die Dateiauswahl lädt sofort hoch, ein eigenes Formular gibt
+ * Zusätzliche PDF-Anhänge einer Rechnung (#272), eines Angebots (#415) oder der Vorlage einer wiederkehrenden Rechnung (#2165),
+ * dazu die Standardanhänge für Angebote in den Einstellungen. Im Entwurf hinzufügen und entfernen, nach dem Festschreiben nur noch ansehen und herunterladen. Die Dateiauswahl lädt sofort hoch, ein eigenes Formular gibt
  * es nicht: Im Editor steht der Abschnitt im Formular des Belegs, mit `aufklappen` eingeklappt und der Zahl der Dateien in der
  * Überschrift (#2457); den Zustand hält der Editor. Im Entwurf einer Rechnung mit Kunde hängt „Lieferschein anhängen“ das
  * gespeicherte PDF eines festgeschriebenen Lieferscheins an, ohne Umweg über Herunterladen und Hochladen.
  */
 export function InvoiceAttachments({
   kind = "rechnung",
+  art,
   ownerId,
   attachments,
   editable,
@@ -77,7 +102,9 @@ export function InvoiceAttachments({
   lieferschein = null,
 }: {
   kind?: AttachmentKind;
-  /** Rechnung oder Angebot; leer bei den Standardanhängen */
+  /** Belegart der Rechnung: Zu einer übernommenen Gutschrift heißen die Sätze nach ihr (#3744) */
+  art?: Belegart;
+  /** Rechnung, Angebot oder Vorlage; leer bei den Standardanhängen */
   ownerId?: string;
   attachments: AttachmentRow[];
   editable: boolean;
@@ -89,7 +116,8 @@ export function InvoiceAttachments({
   /** Nur im Entwurf einer Rechnung mit gewähltem Kunden: dann gibt es „Lieferschein anhängen“ */
   lieferschein?: LieferscheinBezug | null;
 }) {
-  const text = KINDS[kind];
+  const { wort } = belegartWorte(art);
+  const text = kind === "rechnung" ? { ...KINDS.rechnung, owner: `dieser ${wort}`, locked: `Mit der ${wort} festgeschrieben.` } : KINDS[kind];
   const router = useRouter();
   const upload = useServerFn(uploadInvoiceAttachments);
   const remove = useServerFn(removeInvoiceAttachmentFn);
@@ -153,7 +181,7 @@ export function InvoiceAttachments({
   if (!editable && !canAdd && attachments.length === 0) return null;
 
   return (
-    <Rahmen id={headingId} titel={text.heading} kurz={anhaengeKurz(attachments.length)} aufklappen={aufklappen}>
+    <KarteOderAbschnitt id={headingId} titel={text.heading} kurz={anhaengeKurz(attachments.length)} aufklappen={aufklappen}>
       <ConfirmDialog
         open={removing !== null}
         title={`${removing?.filename} entfernen?`}
@@ -166,7 +194,7 @@ export function InvoiceAttachments({
       >
         <p>{text.removeHint}</p>
       </ConfirmDialog>
-      <AnhangListe attachments={attachments} href={text.href} empty={text.empty} editable={editable} busy={busy} onRemove={setRemoving} />
+      <AnhangListe label={text.heading} attachments={attachments} href={text.href} empty={text.empty} editable={editable} busy={busy} onRemove={setRemoving} />
       <AttachmentFooter
         editable={editable}
         canAdd={canAdd}
@@ -175,7 +203,7 @@ export function InvoiceAttachments({
         examples={text.examples}
         lockHint={text.lockHint}
         locked={text.locked}
-        showEmailHint={kind !== "standard"}
+        showEmailHint={kind === "rechnung" || kind === "angebot"}
         onFiles={send}
         onLieferschein={editable && lieferschein ? () => setAuswahl(true) : undefined}
       />
@@ -188,7 +216,7 @@ export function InvoiceAttachments({
         />
       )}
       <Meldungen messages={messages} />
-    </Rahmen>
+    </KarteOderAbschnitt>
   );
 }
 
@@ -198,6 +226,7 @@ const angehaengt = (filename: string, duplicate: boolean | undefined, owner: str
 
 /** Die Anhänge mit Herunterladen und, im Entwurf, Entfernen; ohne Anhänge der Satz dafür */
 function AnhangListe({
+  label,
   attachments,
   href,
   empty,
@@ -205,6 +234,7 @@ function AnhangListe({
   busy,
   onRemove,
 }: {
+  label: string;
   attachments: AttachmentRow[];
   href: string;
   empty: string;
@@ -220,7 +250,7 @@ function AnhangListe({
     );
   }
   return (
-    <ul className="stack" style={{ gap: 8, listStyle: "none", margin: 0, padding: 0 }} aria-label="Zusätzliche Anhänge">
+    <ul className="stack" style={{ gap: 8, listStyle: "none", margin: 0, padding: 0 }} aria-label={label}>
       {attachments.map((row) => (
         <li key={row.id} className="history-row">
           <NewTabLink href={`${href}/${row.id}`} style={{ minWidth: 0, overflowWrap: "anywhere" }}>
@@ -250,7 +280,7 @@ function AnhangListe({
 function Meldungen({ messages }: { messages: Message[] }) {
   if (messages.length === 0) return null;
   return (
-    <ul className="upload-messages" role="status">
+    <ul className="upload-messages" aria-live="polite">
       {messages.map((m, i) => (
         <li key={i} className={`banner banner-${m.tone}`}>
           {m.text}
@@ -322,34 +352,5 @@ function AttachmentFooter({
     <p className="small muted" style={{ margin: 0 }}>
       {locked}
     </p>
-  );
-}
-
-/** Die Karte mit Überschrift; im Editor ein eingeklappter Abschnitt in der Karte der Abschnitte (#355) */
-function Rahmen({
-  id,
-  titel,
-  kurz,
-  aufklappen,
-  children,
-}: {
-  id: string;
-  titel: string;
-  kurz: string;
-  aufklappen: Aufklappen | undefined;
-  children: ReactNode;
-}) {
-  if (!aufklappen) {
-    return (
-      <section className="card" aria-labelledby={id}>
-        <h2 id={id}>{titel}</h2>
-        {children}
-      </section>
-    );
-  }
-  return (
-    <EinklappAbschnitt id={id} titel={titel} kurz={kurz} ebene={2} {...aufklappen}>
-      {children}
-    </EinklappAbschnitt>
   );
 }

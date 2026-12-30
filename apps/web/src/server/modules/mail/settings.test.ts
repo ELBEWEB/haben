@@ -62,7 +62,9 @@ describe.skipIf(!testDatabaseUrl)("Einstellungen für SMTP und Microsoft Graph (
 
   it("behandelt Eingaben ohne Versandweg wie SMTP und liefert nie das Passwort zurück", async () => {
     await mail.saveMailSettings(actor, smtp);
-    expect((await row()).transport).toBe("smtp");
+    const stored = await row();
+    expect(stored.transport).toBe("smtp");
+    expect(Buffer.from(stored.ciphertext).toString("utf8")).not.toContain(smtp.password);
     const summary = (await mail.mailSettingsSummary())!;
     expect(summary.hasSecret).toBe(true);
     expect(summary).not.toHaveProperty("ciphertext");
@@ -70,10 +72,14 @@ describe.skipIf(!testDatabaseUrl)("Einstellungen für SMTP und Microsoft Graph (
   });
 
   it("speichert das Client Secret nur verschlüsselt, auch nicht im Audit-Log", async () => {
+    await mail.saveMailSettings(actor, { ...smtp, bounceCheck: true });
+    expect((await row()).bounce_check).toBe(true);
     await mail.saveMailSettings(actor, graph);
     const stored = await row();
     expect(stored.transport).toBe("graph");
     expect(stored.host).toBeNull();
+    // Microsoft 365 hat keinen IMAP-Zugang, die Suche nach Zustellberichten geht mit dem Wechsel aus (#4222)
+    expect(stored.bounce_check).toBe(false);
     expect(stored.graph_tenant_id).toBe(GUID);
     expect(Buffer.from(stored.ciphertext).toString("utf8")).not.toContain(SECRET);
     expect(crypto.decrypt(stored.ciphertext).toString("utf8")).toBe(SECRET);
@@ -97,6 +103,25 @@ describe.skipIf(!testDatabaseUrl)("Einstellungen für SMTP und Microsoft Graph (
     expect(crypto.decrypt((await row()).ciphertext).toString("utf8")).toBe(SECRET);
   });
 
+  it("schickt ein gespeichertes Geheimnis nie an einen anderen Server oder Tenant", async () => {
+    await mail.saveMailSettings(actor, { ...smtp, sentFolder: "Gesendet" });
+    const vorher = await row();
+    for (const ziel of [{ host: "mail.fremd.example" }, { port: 2525 }, { username: "andere@example.com" }, { imapHost: "imap.fremd.example" }]) {
+      const eingabe = { ...smtp, sentFolder: "Gesendet", ...ziel, password: "" };
+      expect(await reason(mail.saveMailSettings(actor, eingabe)), JSON.stringify(ziel)).toContain("Bitte das Passwort neu eingeben");
+    }
+    expect(await row()).toEqual(vorher);
+    await mail.saveMailSettings(actor, { ...smtp, sentFolder: "Gesendet", fromName: "Neu", password: "" });
+    await mail.saveMailSettings(actor, { ...smtp, host: "mail.neu.example", password: "neues-passwort" });
+    expect(crypto.decrypt((await row()).ciphertext).toString("utf8")).toBe("neues-passwort");
+
+    await mail.saveMailSettings(actor, graph);
+    for (const ziel of [{ graphTenantId: "fremd.onmicrosoft.com" }, { graphClientId: "22222222-2222-4222-8222-222222222222" }]) {
+      expect(await reason(mail.saveMailSettings(actor, { ...graph, ...ziel, clientSecret: "" })), JSON.stringify(ziel)).toBe("Das Client Secret fehlt.");
+    }
+    expect((await row()).graph_tenant_id).toBe(GUID);
+  });
+
   it("prüft Tenant und Client", async () => {
     expect(await reason(mail.saveMailSettings(actor, { ...graph, graphClientId: "keine-guid" }))).toContain("Client-ID");
     expect(await reason(mail.saveMailSettings(actor, { ...graph, graphTenantId: "" }))).toContain("Tenant-ID");
@@ -109,6 +134,7 @@ describe.skipIf(!testDatabaseUrl)("Einstellungen für SMTP und Microsoft Graph (
     expect(stored.graph_auth).toBe("certificate");
     expect(stored.graph_thumbprint).toMatch(/^[0-9a-f]{64}$/);
     expect(crypto.decrypt(stored.ciphertext).toString("utf8")).toContain("BEGIN PRIVATE KEY");
+    expect(Buffer.from(stored.ciphertext).toString("utf8")).not.toContain("PRIVATE KEY");
     const audit = await auditText();
     expect(audit).not.toContain("PRIVATE KEY");
     expect(audit).toContain(stored.graph_thumbprint);

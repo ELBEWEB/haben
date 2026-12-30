@@ -30,7 +30,12 @@ vi.mock("./-dauerbeleg-kopf.tsx", () => ({ useDauerbelegKopf: () => ({ kopf: nul
 vi.mock("./-historie.tsx", () => ({ HistorieAngaben: () => null }));
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
 vi.mock("@tanstack/react-router", () => ({
-  createFileRoute: () => (options: unknown) => ({ options, useLoaderData: () => state.data, useRouteContext: () => ({ rechtsform: "gmbh" }) }),
+  createFileRoute: () => (options: unknown) => ({
+    options,
+    useLoaderData: () => state.data,
+    useRouteContext: () => ({ rechtsform: "gmbh" }),
+    useSearch: () => ({}),
+  }),
   useRouter: () => ({ invalidate: async () => {} }),
   Link: ({ children }: { children?: unknown }) => createElement("span", null, children as never),
 }));
@@ -77,7 +82,7 @@ describe("Bestehender Dauerbeleg: Sichtcheck vor dem Sperren (#3386)", () => {
   beforeEach(() => {
     pruefe.mockReset();
     state.sichtcheck = null;
-    state.data = { vorlage, belege: [], sevdesk: null, suppliers: [], categories: [], kostenstellen: [], kleinunternehmer: false };
+    state.data = { vorlage, belege: [], sevdesk: null, suppliers: [], categories: [], ownAccounts: [], kostenstellen: [], kleinunternehmer: false };
   });
 
   it("fragt bei einer neuen Datei über die Datei, nicht über eine Beleg-Kennung", async () => {

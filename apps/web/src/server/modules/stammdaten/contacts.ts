@@ -23,8 +23,9 @@ import { assertMarkenprofilWaehlbar } from "./markenprofile.ts";
 import type { ContactInput } from "./contact-input.ts";
 import type { ContactReference } from "./contact-reference.ts";
 import { contactSearchFilter } from "./contact-search.ts";
-import { assertIban, assertPlz, assertUstId, ContactError } from "./contact-feldpruefung.ts";
+import { assertPlz, assertUstId, ContactError } from "./contact-feldpruefung.ts";
 import { takeCustomerNumber } from "./customer-numbers.ts";
+import { assertBankfelder, bankfelder, geaenderteBankfelder } from "./kontakt-bankverbindungen.ts";
 import { customerNumberLocked } from "./kundennummer-sperre.ts";
 import { personenkontenVergeben } from "./personenkonten-vergabe.ts";
 import { assertLedgerAccountsFree } from "./reserved-ledger-accounts.ts";
@@ -42,9 +43,15 @@ export const contactCount = () => db.$count(schema.contacts);
 
 /**
  * Kontakte nach Name; mit role nur Kunden bzw. nur Lieferanten (wer beides ist, steht in beiden), mit tagIds nur Kontakte
- * mit mindestens einem dieser Tags
+ * mit mindestens einem dieser Tags. Den Text der Notizen durchsucht nur, wer es mit mitNotizen verlangt (Kontaktliste, #2378)
  */
-export async function listContacts(includeArchived = false, role?: ContactRole, query = "", tagIds: readonly string[] = []): Promise<Contact[]> {
+export async function listContacts(
+  includeArchived = false,
+  role?: ContactRole,
+  query = "",
+  tagIds: readonly string[] = [],
+  mitNotizen = false,
+): Promise<Contact[]> {
   const roleFilter = role === "kunde" ? eq(schema.contacts.isCustomer, true) : role === "lieferant" ? eq(schema.contacts.isSupplier, true) : undefined;
   return db
     .select()
@@ -53,7 +60,7 @@ export async function listContacts(includeArchived = false, role?: ContactRole, 
       and(
         includeArchived ? undefined : isNull(schema.contacts.archivedAt),
         roleFilter,
-        query ? contactSearchFilter(query, true) : undefined,
+        query ? contactSearchFilter(query, { listFields: true, mitNotizen }) : undefined,
         tagIds.length > 0 ? contactHasAnyTag(schema.contacts.id, tagIds) : undefined,
       ),
     )
@@ -138,7 +145,8 @@ export async function getContact(id: string) {
 /** Eine Vorschrift nach § 4 hat am Kontakt nur „steuerfrei“, wie die Auswahl am Entwurf (kontaktSteuerVorgabe) */
 const mitVorschrift = (treatment: TaxTreatment | null) => treatment === "steuerfrei";
 
-function clean({ tags: _tags, ...input }: ContactInput, bisher: KommunikationEintrag[] = []) {
+/** Bereinigt die Eingabe; `iban` und Bankverbindungen setzt der Aufrufer (kontakt-bankverbindungen.ts) */
+function clean({ tags: _tags, iban: _iban, bankverbindungen: _bank, ...input }: ContactInput, bisher: KommunikationEintrag[] = []) {
   const isCustomer = input.isCustomer ?? true;
   const isSupplier = input.isSupplier ?? false;
   if (!isCustomer && !isSupplier) throw new ContactError("Ein Kontakt ist Kunde oder Lieferant oder beides.");
@@ -164,7 +172,6 @@ function clean({ tags: _tags, ...input }: ContactInput, bisher: KommunikationEin
     email: emailText(kommunikation),
     telefon: telefonText(kommunikation),
     ustId: input.ustId.replace(/\s/g, "").toUpperCase(),
-    iban: input.iban.replace(/\s/g, "").toUpperCase(),
     ...(input.skonto === undefined ? {} : { skonto: input.skonto && sortSkonto(input.skonto) }),
     // Die Vorschrift gehört nur zu „steuerfrei“ (#2512): nur zusammen mit der Behandlung; fehlt sie, bleiben beide, wie sie sind
     taxExemption: input.taxTreatment === undefined ? undefined : mitVorschrift(input.taxTreatment) ? (input.taxExemption ?? null) : null,
@@ -193,7 +200,7 @@ export async function createContact(
   personenkonten: readonly PersonenkontoRolle[] = [],
 ): Promise<Contact> {
   assertPlz(input);
-  assertIban(input);
+  assertBankfelder(bankfelder(input));
   assertUstId(input);
   return withActor(actor, async (tx) => {
     const contact = await insertContact(tx, input, { reference, personenkonten });
@@ -219,13 +226,14 @@ export async function insertContact(
 ): Promise<Contact> {
   assertSkontoImZiel(input);
   const eingabe = clean(input);
-  const values = { ...eingabe, ...(await personenkontenVergeben(tx, null, personenkonten, eingabe)) };
-  await assertBankverbindungWaehlbar(tx, values.bankverbindungId);
-  await assertMarkenprofilWaehlbar(tx, values.letterheadProfileId);
+  await assertBankverbindungWaehlbar(tx, eingabe.bankverbindungId);
+  await assertMarkenprofilWaehlbar(tx, eingabe.letterheadProfileId);
   // Ohne eigene Nummer vergibt Haben die nächste, wenn in den Einstellungen ein Format steht; nur an Kunden,
   // ein reiner Lieferant hat keine Kundennummer (#224)
   // Eine eigene Nummer geht immer über die Sperre der Firmenzeile, damit keine gleichzeitige Vergabe sie doppelt nimmt
-  const kundennummer = values.kundennummer || (vergeben && values.isCustomer) ? await takeCustomerNumber(tx, values.kundennummer) : null;
+  const kundennummer = eingabe.kundennummer || (vergeben && eingabe.isCustomer) ? await takeCustomerNumber(tx, eingabe.kundennummer) : null;
+  // Nach der Kundennummer: Aus ihr kann der Debitor kommen (#4174)
+  const values = { ...eingabe, ...bankfelder(input), ...(await personenkontenVergeben(tx, null, personenkonten, { ...eingabe, kundennummer })) };
   await assertLedgerAccountsFree(tx, values, null, personenkontoError);
   const [created] = await samePersonenkonto(tx, () =>
     tx
@@ -243,7 +251,7 @@ const nextVersion = (id: string) => sql<number>`(select coalesce(max(v.version),
 const personenkontoError = (message: string, rolle: PersonenkontoRolle) => new ContactError(message, { felder: [`${rolle}Nr`] });
 
 /**
- * Debitor und Kreditor sind eindeutig (Unique-Constraints in contacts). Statt des Fehlers der Datenbank nennt die Meldung
+ * Debitor und Kreditor sind eindeutig (Teilindizes in contacts). Statt des Fehlers der Datenbank nennt die Meldung
  * den Kontakt, der die Nummer schon hat. Ein Savepoint hält die Transaktion des Aufrufers für die Abfrage benutzbar.
  */
 async function samePersonenkonto<T>(tx: Tx, write: () => Promise<T>): Promise<T> {
@@ -264,6 +272,7 @@ async function samePersonenkonto<T>(tx: Tx, write: () => Promise<T>): Promise<T>
 /**
  * Änderungen erhöhen per Trigger die Version; alte Stände bleiben in contact_versions. `reference` setzt oder ersetzt die
  * Referenz eines Dienstes (#3500), null entfernt sie, ohne Angabe bleibt sie. `personenkonten` wie bei createContact.
+ * Mit `basis` nur, wenn der Kontakt noch diese Version hat: Die REST-API schreibt auch die nicht genannten Felder zurück (#3989).
  */
 export async function updateContact(
   actor: string,
@@ -271,16 +280,19 @@ export async function updateContact(
   input: ContactInput,
   reference?: ContactReference | null,
   personenkonten: readonly PersonenkontoRolle[] = [],
+  basis?: number,
 ): Promise<Contact> {
   return withActor(actor, async (tx) => {
     const { contacts } = schema;
     const [current] = await tx
       .select({
+        version: contacts.version,
         kundennummer: contacts.kundennummer,
         plz: contacts.plz,
         land: contacts.land,
         ustId: contacts.ustId,
         iban: contacts.iban,
+        bankverbindungen: contacts.bankverbindungen,
         debitorNr: contacts.debitorNr,
         kreditorNr: contacts.kreditorNr,
         kommunikation: contacts.kommunikation,
@@ -291,10 +303,11 @@ export async function updateContact(
       .where(eq(contacts.id, id))
       .for("update");
     if (!current) throw new ContactError("Kontakt nicht gefunden.");
+    if (basis !== undefined && current.version !== basis) throw new ContactError("Der Kontakt wurde zwischenzeitlich geändert.");
     const eingabe = clean(input, current.kommunikation);
-    const values = { ...eingabe, ...(await personenkontenVergeben(tx, id, personenkonten, eingabe)) };
+    const bank = await geaenderteBankfelder(tx, id, input, current);
+    const values = { ...eingabe, ...bank, ...(await personenkontenVergeben(tx, id, personenkonten, eingabe)) };
     assertPlz(input, current);
-    assertIban(input, current.iban);
     assertUstId(input, current.ustId);
     assertSkontoImZiel(input, current);
     await assertBankverbindungWaehlbar(tx, values.bankverbindungId);

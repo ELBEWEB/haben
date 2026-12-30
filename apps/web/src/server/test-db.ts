@@ -17,7 +17,7 @@ export { testDatabaseUrl };
  * Zwischen Testdateien auf demselben Worker leert `setupTestDb` die Worker-Datenbank per DELETE, stellt die Startzeilen
  * der Migrationen und alle Sequenzen wieder her, statt 700+ Mal DROP/CREATE DATABASE samt globalem Checkpoint
  * auszulösen. Weicht der Schema-Fingerabdruck (Tabellen, Spalten, Defaults, Constraints, Trigger, Funktionen, Policies,
- * Indizes, Rollen, Schemata, DB-Parameter, Migrationen) von der Vorlage ab oder fordert ein Test `{ freshDb: true }` an,
+ * Indizes, Rollen, Schemata samt Rechten, DB-Parameter, Migrationen) von der Vorlage ab oder fordert ein Test `{ freshDb: true }` an,
  * wird die Datenbank frisch geklont.
  */
 const baseUrl = process.env.TEST_DATABASE_URL;
@@ -89,7 +89,7 @@ export function workerDocumentsDir(): string {
 }
 
 /** Wendet alle Migrationen auf die Datenbank hinter `url` an */
-async function migrateTestDb(url: string): Promise<void> {
+export async function migrateTestDb(url: string): Promise<void> {
   const sql = testClient(url);
   try {
     const { drizzle } = await import("drizzle-orm/postgres-js");
@@ -168,6 +168,38 @@ export function leeren(sql: postgres.Sql) {
       }
     });
   };
+}
+
+/**
+ * Stellt einen Zustand her, den die Trigger sonst verhindern, etwa eine Instanz ohne aktiven Inhaber wie im SSO-Modus
+ * (#3937). Nur diese eine Transaktion läuft ohne Trigger, auch ohne Audit-Log.
+ */
+export async function ohneTrigger(sql: postgres.Sql, work: (tx: postgres.TransactionSql) => Promise<unknown>): Promise<void> {
+  await sql.begin(async (tx) => {
+    await tx`set local session_replication_role = replica`;
+    await work(tx);
+  });
+}
+
+/** Schaltet die Sperren abgelöster Spalten; ihre Trigger erkennt man an der gemeinsamen Funktion */
+const spaltensperren = (tx: postgres.TransactionSql, zustand: "enable" | "disable") =>
+  tx.unsafe(`do $$ declare t record; begin
+    for t in select tgrelid::regclass as tabelle, tgname from pg_trigger where tgfoid = to_regproc('public.haben_reject_retired_column') loop
+      execute format('alter table %s ${zustand} trigger %I', t.tabelle, t.tgname);
+    end loop;
+  end $$`);
+
+/**
+ * Schreibt Altbestand in abgelöste Spalten, etwa Kategorie und Privatanteil am Beleg aus der Zeit vor den Positionen
+ * (#1975). Anders als bei `ohneTrigger` ruhen nur die Sperren dieser Spalten, und nur in dieser einen Transaktion;
+ * Festschreibung, Audit-Log und Siegel gelten weiter.
+ */
+export async function altbestandSchreiben(sql: postgres.Sql, work: (tx: postgres.TransactionSql) => Promise<unknown>): Promise<void> {
+  await sql.begin(async (tx) => {
+    await spaltensperren(tx, "disable");
+    await work(tx);
+    await spaltensperren(tx, "enable");
+  });
 }
 
 /**

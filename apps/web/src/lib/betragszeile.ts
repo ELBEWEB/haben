@@ -1,11 +1,21 @@
-import { formatDecimal, parseEuro, taxIncluded, taxOf, type Allocation, type BasisPoints, type Cents, type DauerbelegBetrag } from "@haben/core";
+import {
+  formatDecimal,
+  parseEuro,
+  taxIncluded,
+  taxOf,
+  type Allocation,
+  type BasisPoints,
+  type Cents,
+  dauerbelegKontierung,
+  type DauerbelegKontierung,
+} from "@haben/core";
 import { flaecheAusAllocation, type FlaecheText } from "./flaeche.ts";
 
 /** 19, 7 oder 0 %, am Eingangsbeleg auch ein eigener Satz (#696) */
 export type BetragsSatz = BasisPoints;
 
 /** Eine Zeile unter „Beträge je Steuersatz“ am Beleg; die Beträge als Text, wie eingetippt */
-export interface Betragszeile extends Pick<DauerbelegBetrag, "kost1Id" | "kost2Id"> {
+export interface Betragszeile extends DauerbelegKontierung {
   key: number;
   taxRate: BetragsSatz;
   net: string;
@@ -102,7 +112,7 @@ function vonBrutto(row: Betragszeile): Betragszeile {
  * Netto und Steuer; daraus folgt, wie die Zeile entstand. Von Hand geändert ist eine Steuer nur, wenn sie weder aus dem Netto
  * noch aus Netto plus Steuer als Brutto folgt; dann bleibt sie stehen, etwa ein Cent Abweichung laut Rechnung. Folgt sie nur
  * aus dem Brutto (45,00 € zu 19 %: 37,82 € + 7,18 €, aus dem Netto wären es 7,19 €), war das Brutto die Eingabe: Ein anderer
- * Satz behält es wie direkt nach der Eingabe (docs/belege.md, Beträge).
+ * Satz behält es wie direkt nach der Eingabe (docs/belege-betraege.md).
  */
 export function betragszeileGespeichert(key: number, taxRate: BetragsSatz, net: Cents, tax: Cents, leer: boolean): Betragszeile {
   const ausNetto = tax === taxOf(net, taxRate);
@@ -116,7 +126,7 @@ export function betragszeileGespeichert(key: number, taxRate: BetragsSatz, net: 
  */
 export function betragszeileAusVorlage(
   key: number,
-  a: Pick<DauerbelegBetrag, "kost1Id" | "kost2Id"> & {
+  a: DauerbelegKontierung & {
     taxRate: BetragsSatz;
     net: Cents;
     tax: Cents;
@@ -140,8 +150,7 @@ export function betragszeileAusVorlage(
     ...zeile,
     ...(a.category === undefined ? {} : { category: a.category }),
     ...(a.description === undefined ? {} : { description: a.description }),
-    ...(a.kost1Id == null ? {} : { kost1Id: a.kost1Id }),
-    ...(a.kost2Id == null ? {} : { kost2Id: a.kost2Id }),
+    ...dauerbelegKontierung(a),
     ...(a.key === undefined ? {} : { zeilenKey: a.key }),
     ...(a.parentKey === undefined || a.parentKey === null ? {} : { parentKey: a.parentKey }),
     ...(flaeche === null ? {} : { flaeche }),

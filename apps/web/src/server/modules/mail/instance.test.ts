@@ -7,7 +7,7 @@ import { createServer } from "node:tls";
 import { simpleParser } from "mailparser";
 import type postgres from "postgres";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { ohneTrigger, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
 import { setSentFolderForTests } from "./ablage.ts";
 import { makeTestCertificate } from "./graph/zertifikat-testhilfe.ts";
 import { smtpTransport } from "./transport-smtp.ts";
@@ -120,7 +120,7 @@ describe.skipIf(!testDatabaseUrl || !cert)("Vorgegebener SMTP-Zugang (TLS, Postg
     expect(invoiceMail.to).toMatchObject({ value: [{ address: "kunde@example.org" }] });
     expect(invoiceMail.attachments[0]?.content.toString()).toBe("%PDF-1.7");
     // Ohne Antwortadresse und Empfänger der Erinnerungen, etwa bei SSO, gibt es keine Adresse für die Blindkopie
-    await sql`update "user" set locked_at = now()`;
+    await ohneTrigger(sql, (tx) => tx`update "user" set locked_at = now()`);
     expect(await invoiceMailDraft(invoice!.id)).toMatchObject({ configured: true, copyPossible: false });
     recipients.length = 0;
     expect((await sendInvoiceMail(actor, invoice!.id, input)).ok).toBe(true);
@@ -150,8 +150,8 @@ describe.skipIf(!testDatabaseUrl || !cert)("Vorgegebener SMTP-Zugang (TLS, Postg
   });
   it("überstimmt einen vorhandenen Zugang und schützt ihn vor Überschreiben und Löschen", async () => {
     await sql`delete from mail_settings`;
-    await sql`insert into mail_settings (host,port,secure,username,ciphertext,from_address,reminder_to,imap_host)
-    values('alt.example',465,true,'alt',${Buffer.from("alt")},'alt@example.org','alt@firma.example','fremd.example')`;
+    await sql`insert into mail_settings (host,port,secure,username,ciphertext,from_address,reminder_to,imap_host,bounce_check)
+    values('alt.example',465,true,'alt',${Buffer.from("alt")},'alt@example.org','alt@firma.example','fremd.example',true)`;
     await expect(mail.deleteMailSettings(actor)).rejects.toThrow("Konfiguration");
     await expect(
       mail.saveMailSettings(actor, {
@@ -170,7 +170,8 @@ describe.skipIf(!testDatabaseUrl || !cert)("Vorgegebener SMTP-Zugang (TLS, Postg
     const test = await simpleParser(messages.at(-1)!);
     expect(test.from?.value).toEqual([{ address, name: "Rechnung" }]);
     expect(test.to).toMatchObject({ value: [{ address: "alt@firma.example" }] });
-    expect(await mail.loadMailSettings()).toMatchObject({ imapHost: "" });
+    // Das Postfach gehört dem Betreiber: keine Ablage und keine Suche nach Zustellberichten (#4222)
+    expect(await mail.loadMailSettings()).toMatchObject({ imapHost: "", bounceCheck: false });
     expect(await sql`select host,imap_host from mail_settings`).toEqual([{ host: "alt.example", imap_host: "fremd.example" }]);
   });
   describe("schreibt die Ursache ins Server-Log, nicht in Oberfläche und Protokoll", () => {

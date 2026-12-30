@@ -13,14 +13,18 @@ import { erwartung, ladeZahlungsverhalten } from "./zahlungsverhalten.ts";
  * wann sie kommt, entscheidet das Finanzamt).
  */
 
-const text = (p: OpenPosition) => [p.number, p.party].filter(Boolean).join(" · ");
+const text = (p: OpenPosition) => [p.number, p.rate && `Rate ${p.rate.nr} von ${p.rate.von}`, p.party].filter(Boolean).join(" · ");
+
+/** Median der Tage über Fälligkeit, wenn er für den Posten gilt: nicht bei einer Erstattung und nicht bei Raten, deren Termine vereinbart sind (#4065) */
+export const zahltErfahrungsgemaess = (p: Pick<OpenPosition, "open" | "rate">, median: number | undefined): number | undefined =>
+  p.open > 0 && !p.rate ? median : undefined;
 
 /**
  * Umsatzsteuer im offenen Betrag einer Rechnung, anteilig wie bei einer Teilzahlung. Nur bei Istversteuerung entsteht sie
  * erst mit dem Zahlungseingang (§ 13 Abs. 1 Nr. 1 Buchst. b UStG); bei Sollversteuerung ist sie mit der Rechnung schon
  * gebucht und steckt in der Voranmeldung.
  */
-async function steuerJeRechnung(ids: string[]): Promise<Map<string, { tax: number; gross: number }>> {
+export async function steuerJeRechnung(ids: string[]): Promise<Map<string, { tax: number; gross: number }>> {
   if (ids.length === 0) return new Map();
   const rows = await db
     .select({ id: schema.invoices.id, tax: schema.invoices.tax, gross: schema.invoices.gross })
@@ -29,15 +33,19 @@ async function steuerJeRechnung(ids: string[]): Promise<Map<string, { tax: numbe
   return new Map(rows.map((r) => [r.id, r]));
 }
 
-async function kontaktJeRechnung(ids: string[]): Promise<Map<string, string>> {
+/** Kontakt je Rechnung und ob sie per Lastschrift eingezogen wird */
+async function kontaktJeRechnung(ids: string[]): Promise<Map<string, { id: string; lastschrift: boolean }>> {
   if (ids.length === 0) return new Map();
-  const rows = await db.select({ id: schema.invoices.id, contactId: schema.invoices.contactId }).from(schema.invoices).where(inArray(schema.invoices.id, ids));
-  return new Map(rows.flatMap((r) => (r.contactId ? [[r.id, r.contactId] as const] : [])));
+  const rows = await db
+    .select({ id: schema.invoices.id, contactId: schema.invoices.contactId, art: schema.invoices.paymentMethod })
+    .from(schema.invoices)
+    .where(inArray(schema.invoices.id, ids));
+  return new Map(rows.flatMap((r) => (r.contactId ? [[r.id, { id: r.contactId, lastschrift: r.art === "lastschrift" }] as const] : [])));
 }
 
 /**
  * Forderungen: zu dem Tag, an dem der Kunde erfahrungsgemäß zahlt (Fälligkeit plus Median der Tage über Fälligkeit, #2759),
- * sonst zur Fälligkeit; Lastschriften bleiben dort. Überfällige stehen frühestens am nächsten Werktag als geschätzt;
+ * sonst zur Fälligkeit; Lastschriften und vereinbarte Raten (#4065) bleiben dort. Überfällige stehen frühestens am nächsten Werktag als geschätzt;
  * `ueberfaellige: false` lässt sie weg.
  */
 async function forderungen(k: Kontext, receivables: OpenPosition[], ueberfaellige: boolean): Promise<LiquiditaetsPosten[]> {
@@ -54,7 +62,7 @@ async function forderungen(k: Kontext, receivables: OpenPosition[], ueberfaellig
     if (ueberfaellig && !ueberfaellige && r.open > 0) return [];
     // Eine Erstattung (open < 0) und Lastschriften behalten ihren Termin; sonst zählt, wann der Kunde erfahrungsgemäß zahlt (#2759)
     const kontakt = kontakte.get(r.id);
-    const erwartet = r.open > 0 && kontakt && !verhalten.lastschrift.has(r.id) ? erwartung(k, r.dueDate, verhalten.mediane.get(kontakt)) : null;
+    const erwartet = kontakt && !verhalten.lastschrift.has(r.id) ? erwartung(k, r.dueDate, zahltErfahrungsgemaess(r, verhalten.mediane.get(kontakt.id))) : null;
     const datum = erwartet?.datum ?? (ueberfaellig ? naechsterTag : r.dueDate);
     const rechnung = steuern.get(r.id);
     const steuer =
@@ -68,7 +76,8 @@ async function forderungen(k: Kontext, receivables: OpenPosition[], ueberfaellig
       sicherheit: ueberfaellig ? "geschaetzt" : "erwartet",
       ...(ueberfaellig ? { ueberfaellig: true, faellig: r.dueDate } : {}),
       ...(erwartet ? { zahlungsverhalten: erwartet.zahlungsverhalten } : {}),
-      ...(steuer !== 0 ? { steuer: { betrag: steuer, datum } } : {}),
+      ...(steuer !== 0 ? { steuer: { betrag: steuer, datum, mitZahlung: true as const } } : {}),
+      ...(r.open > 0 && kontakt && !kontakt.lastschrift ? { kunde: { id: kontakt.id, name: r.party ?? text(r) } } : {}),
     });
   });
 }

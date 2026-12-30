@@ -8,6 +8,12 @@ describe("invoiceTitle", () => {
     expect(invoiceTitle("storno", "schluss")).toBe("Stornorechnung");
     expect(invoiceTitle("angebot")).toBe("Angebot");
   });
+
+  it("nennt eine im Gutschriftverfahren erhaltene Gutschrift so, nie ihr Storno (#3744)", () => {
+    expect(invoiceTitle("rechnung", null, "gutschrift")).toBe("Gutschrift");
+    expect(invoiceTitle("rechnung", null, null)).toBe("Rechnung");
+    expect(invoiceTitle("storno", null, null)).toBe("Stornorechnung");
+  });
 });
 
 describe("customerDraft (#1557)", () => {
@@ -23,6 +29,12 @@ describe("customerDraft (#1557)", () => {
     { days: 7, percentBp: 200 },
     { days: 30, percentBp: 100 },
   ];
+
+  it("übernimmt Bestellung und Vertrag des Kunden, ohne Vorgabe bleiben sie leer (#688)", () => {
+    const rahmen = { ...kunde, buyerOrderReference: "4500012345", contractReference: "RV-7" };
+    expect(customerDraft(draft, [rahmen], "k1", firmenSkonto)).toMatchObject({ buyerOrderReference: "4500012345", contractReference: "RV-7" });
+    expect(customerDraft(draft, [kunde], "k1", firmenSkonto)).toMatchObject({ buyerOrderReference: "", contractReference: "" });
+  });
 
   it("übernimmt Sprache, Format und Skonto des Kunden wie beim Wählen im Editor", () => {
     // Skonto aus den Firmendaten ohne eigenes; Fristen über das Zahlungsziel hinaus entfallen

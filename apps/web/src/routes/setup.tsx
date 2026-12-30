@@ -12,7 +12,7 @@ import { Field } from "../components/Field.tsx";
 import { NewTabLink } from "../components/NewTabLink.tsx";
 
 // Die Anleitung nennt, wo der Einrichtungscode steht (Log des Servers)
-const CODE_DOCS = "https://haben.app/einrichtung.html#konto-anlegen";
+const CODE_DOCS = "https://haben.app/einrichtung-konto.html#konto-anlegen";
 
 export const Route = createFileRoute("/setup")({
   beforeLoad: async () => {
@@ -107,7 +107,8 @@ function SetupPage() {
     <AuthKarte titel="Haben einrichten">
       <form ref={form} className="stack" onSubmit={createAccount} noValidate>
         <p className="muted">
-          Haben hat genau ein Konto. Nach dem Anlegen richtest du einen Passkey ein: Anmelden mit Fingerabdruck, Gesicht oder PIN deines Geräts.
+          Hier legst du das erste Konto an, den Inhaber mit allen Rechten. Danach richtest du einen Passkey ein: Anmelden mit Fingerabdruck, Gesicht oder PIN
+          deines Geräts.
         </p>
         <Field
           label="Einrichtungscode"

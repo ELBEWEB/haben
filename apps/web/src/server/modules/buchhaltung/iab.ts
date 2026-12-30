@@ -17,6 +17,8 @@ import { db, schema, type Db, type Tx } from "../../db/index.ts";
 import { UserError } from "../../errors.ts";
 import { euerAbgegeben, listBetriebe, loadCostCenterCodes, type Betrieb } from "../kostenstellen/index.ts";
 import { loadCompany, wirtschaftsjahrDerFirma } from "../stammdaten/index.ts";
+import { withAdditions } from "./asset-nachtrag.ts";
+import { wertgrenzenNachMinderung } from "./asset-wertgrenzen.ts";
 
 export class IabError extends UserError {}
 
@@ -160,7 +162,7 @@ export async function iabErfassen(actor: string, input: z.input<typeof iabErfass
 }
 
 async function iabAnlage(tx: Tx, assetId: string, kapitalgesellschaft: boolean) {
-  const [asset] = await tx.select().from(schema.assets).where(eq(schema.assets.id, assetId)).for("update");
+  const [asset] = await withAdditions(tx, await tx.select().from(schema.assets).where(eq(schema.assets.id, assetId)).for("update"));
   if (!asset) throw new IabError("Die Anlage wurde nicht gefunden.");
   const [gebucht] = await tx
     .select({ id: schema.assetDepreciations.id })
@@ -168,6 +170,8 @@ async function iabAnlage(tx: Tx, assetId: string, kapitalgesellschaft: boolean) 
     .where(eq(schema.assetDepreciations.assetId, assetId))
     .limit(1);
   if (asset.openingDate || (!kapitalgesellschaft && gebucht)) throw new IabError("Für diese Anlage liegen bereits AfA-Buchungen oder ein Eröffnungswert vor.");
+  if (asset.additions.length > 0)
+    throw new IabError("Die Anlage hat nachträgliche Anschaffungskosten; einen Investitionsabzugsbetrag kann Haben ihr nicht mehr zuordnen.");
   return asset;
 }
 
@@ -231,6 +235,9 @@ export async function iabZuordnen(actor: string, assetId: string, input: z.input
         { ...data, abzugsjahr: quelle.jahr, verfuegbar: quelle.offen },
       ]);
       depreciationSchedule({ ...asset, beginnMonat, cost: steuerbasis });
+      // § 7g Abs. 2 Satz 3 EStG: Die Herabsetzung mindert auch die Kosten im Sinne von § 6 Abs. 2 und 2a
+      const grenzen = await wertgrenzenNachMinderung(tx, company, asset, steuerbasis);
+      if (grenzen.length > 0) throw new IabError(grenzen.join(", "));
     } catch (error) {
       if (error instanceof AssetError || error instanceof RangeError) throw new IabError(error.message);
       throw error;
@@ -295,7 +302,7 @@ export async function iabHerabsetzungen(ids: string[], q: Db | Tx = db): Promise
 export async function iabZuordnungZuruecknehmen(actor: string, assetId: string, iabId: string): Promise<void> {
   return withActor(actor, async (tx) => {
     await tx.execute(iabSperre);
-    const [asset] = await tx.select().from(schema.assets).where(eq(schema.assets.id, assetId)).for("update");
+    const [asset] = await withAdditions(tx, await tx.select().from(schema.assets).where(eq(schema.assets.id, assetId)).for("update"));
     if (!asset) throw new IabError("Die Anlage wurde nicht gefunden.");
     const vorher = (await iabHerabsetzungen([assetId], tx)).get(assetId) ?? 0;
     // Das Löschen schreibt ins Audit-Log. Die Kostenstelle für die Korrekturbuchung vorher sperren.

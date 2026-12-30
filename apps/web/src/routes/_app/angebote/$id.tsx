@@ -1,8 +1,9 @@
 import { tabTitel } from "../../../lib/tab-titel.ts";
-import { discountFromColumns, type UnitLabel } from "@haben/core";
+import { arbeitskostenFelder, discountFromColumns, type UnitLabel } from "@haben/core";
 import { createFileRoute } from "@tanstack/react-router";
 import { InvoiceAttachments } from "../../../components/InvoiceAttachments.tsx";
 import { InvoiceEditor } from "../../../components/InvoiceEditor.tsx";
+import { referenzWerte } from "../../../lib/referenzen.ts";
 import { useAction } from "../../../lib/use-action.ts";
 import { getQuoteDetail } from "../../../server/functions/quotes.ts";
 import { FinalQuote } from "./-finales-angebot.tsx";
@@ -26,10 +27,11 @@ function QuotePage() {
         key={quote.updatedAt.toISOString()}
         action={draftAction}
         kontext={data.kontext}
-        entwurf={{ id: quote.id, version: data.version, issues: data.issues }}
+        entwurf={{ id: quote.id, version: data.version, issues: data.issues, assistant: data.assistant }}
         kind="angebot"
         initial={{
           contactId: quote.contactId,
+          gespeicherterKunde: data.contact,
           contactPersonId: quote.contactPersonId,
           bankverbindungId: quote.bankverbindungId,
           letterheadProfileId: quote.letterheadProfileId,
@@ -41,9 +43,7 @@ function QuotePage() {
           format: "zugferd",
           intro: quote.intro,
           note: quote.note,
-          buyerOrderReference: quote.buyerOrderReference,
-          sellerOrderReference: quote.sellerOrderReference,
-          despatchAdviceReference: quote.despatchAdviceReference,
+          ...referenzWerte(quote),
           deliveryAddress: quote.deliveryAddress,
           taxTreatment: quote.taxTreatment,
           taxDetails: quote.taxDetails,
@@ -55,6 +55,9 @@ function QuotePage() {
           discount: discountFromColumns(quote.discountPercent, quote.discountAmount),
           paymentPlan: quote.paymentPlan,
           paymentPlanInConfirmation: quote.paymentPlanInConfirmation,
+          recurrence: quote.recurrence,
+          minTermMonths: quote.minTermMonths,
+          noticePeriod: quote.noticePeriod,
           lines: data.lines.map((line) => ({
             description: line.description,
             detail: line.detail,
@@ -65,11 +68,14 @@ function QuotePage() {
             taxRate: line.taxRate as 1900 | 700 | 0,
             discount: discountFromColumns(line.discountPercent, line.discountAmount),
             kind: line.kind,
-            arbeitskosten: line.arbeitskosten,
+            recurring: line.recurring ?? false,
+            ...arbeitskostenFelder(line),
             heading: line.heading,
             textAfter: line.textAfter ?? "",
             subtotalAfter: line.subtotalAfter,
             hidePrice: line.hidePrice,
+            imageSha256: line.imageSha256,
+            hideImage: line.hideImage,
           })),
         }}
         attachments={(aufklappen, stand) => (

@@ -1,5 +1,5 @@
 import { tabTitel } from "../../../../lib/tab-titel.ts";
-import { DUNNING_LEVELS } from "@haben/core";
+import { belegartWorte, DUNNING_LEVELS } from "@haben/core";
 import { Link, createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { type FormEvent, useEffect, useState } from "react";
@@ -50,7 +50,7 @@ function NewDunningPage() {
       <div className="page-head">
         <div>
           <div className="eyebrow">
-            <Link to="/rechnungen/mahnwesen">Mahnwesen</Link> › Rechnung {draft.invoice.number}
+            <Link to="/rechnungen/mahnwesen">Mahnwesen</Link> › {belegartWorte(draft.invoice.documentType).wort} {draft.invoice.number}
           </div>
           <h1>{label}</h1>
         </div>
@@ -70,7 +70,15 @@ function NewDunningPage() {
           panel: (
             // Gestaltung und Logo gehören zum Markenprofil der Rechnung (#245)
             <MarkenprofilKontext.Provider value={draft.profil}>
-              <DesignPanel draft={designDraft} vatRates={0} positions={false} logo={logo} onLogoChanged={setLogo} layoutType="mahnung" />
+              <DesignPanel
+                draft={designDraft}
+                vatRates={0}
+                positions={false}
+                logo={logo}
+                background={draft.background}
+                onLogoChanged={setLogo}
+                layoutType="mahnung"
+              />
             </MarkenprofilKontext.Provider>
           ),
           onClosed: designDraft.discard,

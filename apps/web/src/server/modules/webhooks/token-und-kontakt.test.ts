@@ -1,6 +1,6 @@
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { leeren, ohneTrigger, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
 import { empfaengerStarten, type Empfaenger } from "./test-empfaenger.ts";
 
 /*
@@ -74,9 +74,8 @@ describe.skipIf(!testDatabaseUrl)("Webhooks: Gültigkeit des Tokens und Kontakt�
 
   beforeEach(async () => {
     mcpServer.resetRateLimitForTests();
-    await leeren(sql)`truncate webhook_deliveries, webhooks, mcp_calls, mcp_tokens, contact_versions, contacts, company cascade`;
+    await leeren(sql)`truncate webhook_deliveries, webhooks, mcp_calls, mcp_tokens, contact_versions, contacts, company, "user" cascade`;
     await sql`insert into company (id, name) values (1, 'Testfirma')`;
-    await sql`delete from "user" where id = ${actor}`;
     await sql`insert into "user"(id,name,email,role) values (${actor}, 'Inhaber', 'webhook-inhaber@example.de', 'inhaber')`;
     empfaenger.received.length = 0;
     empfaenger.status = 200;
@@ -119,7 +118,7 @@ describe.skipIf(!testDatabaseUrl)("Webhooks: Gültigkeit des Tokens und Kontakt�
     await melden();
     expect(await offene()).toBe(1);
 
-    await db.db.update(db.schema.user).set({ lockedAt: new Date() });
+    await ohneTrigger(sql, (tx) => tx`update "user" set locked_at = now()`);
     expect(await call(token, "GET", "/webhooks")).toBe(401);
 
     // Vor dem Entzug vorgemerkt: geht nicht mehr hinaus
@@ -136,7 +135,7 @@ describe.skipIf(!testDatabaseUrl)("Webhooks: Gültigkeit des Tokens und Kontakt�
     await melden();
     // Während der ersten Zustellung verliert der Verantwortliche die Rolle; bei SSO läuft ebenso seine Bestätigung ab
     empfaenger.beimEmpfang = async () => {
-      await sql`update "user" set locked_at = now() where id = ${actor}`;
+      await ohneTrigger(sql, (tx) => tx`update "user" set locked_at = now() where id = ${actor}`);
     };
     await webhooks.zustellen();
     expect(empfaenger.received).toHaveLength(1);
@@ -148,6 +147,16 @@ describe.skipIf(!testDatabaseUrl)("Webhooks: Gültigkeit des Tokens und Kontakt�
     const kontakt = await stammdaten.createContact(actor, nordwerk);
     expect(await withActor(actor, (tx) => stammdaten.setContactIbanIfEmpty(tx, kontakt.id, "DE02120300000000202051"))).toBe(true);
     expect(await offene()).toBe(1);
+  });
+
+  it("übernimmt die IBAN eines Zahlers nicht, wenn der Kontakt auch Lieferant ist: dorthin gehen Überweisungen", async () => {
+    const gefuehrt = await stammdaten.createContact(actor, nordwerk);
+    await sql`update contacts set is_supplier = true where id = ${gefuehrt.id}`;
+    const amBeleg = await stammdaten.createContact(actor, { ...nordwerk, name: "Büro Müller" });
+    await sql`insert into documents (supplier_name, supplier_contact_id, filename, mime_type, sha256, size) values ('Büro Müller', ${amBeleg.id}, 'a.pdf', 'application/pdf', ${"a".repeat(64)}, 1)`;
+    for (const { id } of [gefuehrt, amBeleg]) {
+      expect(await withActor(actor, (tx) => stammdaten.setContactIbanIfEmpty(tx, id, "DE02120300000000202051"))).toBe(false);
+    }
   });
 
   it("meldet kontakt.geaendert auch für Archivieren und eine neue Lieferanschrift", async () => {

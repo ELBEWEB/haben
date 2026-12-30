@@ -8,12 +8,15 @@ import { FilterLeiste, FilterSuche, useTextInAdresse, zaehlerText } from "./List
 import { ZeitraumPicker } from "./ZeitraumPicker.tsx";
 import { Field } from "./Field.tsx";
 import type { ServiceEntryRow } from "./ServiceEntryForm.tsx";
+import { useVertrieb } from "../lib/use-rolle.tsx";
 
 type Customers = Awaited<ReturnType<typeof getServiceEntries>>["customers"];
+type Articles = Awaited<ReturnType<typeof getServiceEntries>>["articles"];
 
 /** Der Filter der Liste, wie er in der Adresse steht */
 export type ServiceEntrySearch = {
   kunde?: string | undefined;
+  artikel?: string | undefined;
   von?: string | undefined;
   bis?: string | undefined;
   stand?: "offen" | "abgerechnet" | "nicht-abrechenbar" | undefined;
@@ -25,11 +28,13 @@ export type ServiceEntrySearch = {
 export function LeistungsFilter({
   search,
   customers,
+  articles,
   filter,
   standFest,
   gezeigt,
 }: {
   search: ServiceEntrySearch;
+  articles: Articles;
   customers: Customers;
   filter: (patch: Partial<ServiceEntrySearch>, replace?: boolean) => void;
   standFest: boolean;
@@ -72,7 +77,7 @@ export function LeistungsFilter({
           ),
         )}
       </div>
-      <Field label="Kunde" hideLabel>
+      <Field label="Kunde" hideLabel className="filter-halb">
         {(control) => (
           <select {...control} value={search.kunde ?? ""} onChange={(e) => filter({ kunde: e.target.value || undefined })}>
             <option value="">Alle Kunden</option>
@@ -86,7 +91,21 @@ export function LeistungsFilter({
           </select>
         )}
       </Field>
-      <Field label="Projekt" hideLabel>
+      {articles.length > 0 && (
+        <Field label="Artikel" hideLabel className="filter-halb">
+          {(control) => (
+            <select {...control} value={search.artikel ?? ""} onChange={(e) => filter({ artikel: e.target.value || undefined })}>
+              <option value="">Alle Artikel</option>
+              {articles.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.description}
+                </option>
+              ))}
+            </select>
+          )}
+        </Field>
+      )}
+      <Field label="Projekt" hideLabel className="filter-halb">
         {(control) => <input {...control} type="search" placeholder="Projekt" value={projekt} onChange={(e) => setProjekt(e.target.value)} maxLength={200} />}
       </Field>
     </FilterLeiste>
@@ -171,6 +190,8 @@ export function LeistungsZeile({
   loeschen: () => void;
   wahl?: { gewaehlt: boolean; onChange: () => void };
 }) {
+  // Einträge anlegen und ändern darf „vertrieb“ nicht, nur abrechnen (#607)
+  const vertrieb = useVertrieb();
   return (
     <div className={wahl ? "table-row service-cols service-pick" : "table-row service-cols"}>
       {wahl && (
@@ -216,7 +237,7 @@ export function LeistungsZeile({
       <div className="num">{e.hourlyRateCents === null ? <span className="muted">fehlt</span> : formatEuro(e.hourlyRateCents)}</div>
       <div className="num">{e.hourlyRateCents === null || e.nonBillable ? "" : formatEuro(billableAmount(e))}</div>
       <div className="actions" style={{ justifyContent: "flex-end", flexWrap: "nowrap" }}>
-        {e.invoiceId === null && (
+        {e.invoiceId === null && !vertrieb && (
           <>
             <button type="button" className="btn btn-sm" aria-label={`Eintrag vom ${serviceEntryDay(e)} bearbeiten`} onClick={bearbeiten}>
               Bearbeiten

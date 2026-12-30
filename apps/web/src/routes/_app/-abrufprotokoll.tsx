@@ -24,8 +24,6 @@ import { formatDate, formatDateTime } from "../../lib/format.ts";
 import type { ListenZeitraum } from "../../lib/listen-zeitraum.ts";
 import { getAbrufprotokoll } from "../../server/functions/abrufprotokoll.ts";
 
-/** Erste Seite für den Loader; „Mehr anzeigen“ lädt ältere Läufe über `before` nach */
-export const ERSTE_SEITE = 25;
 const NAECHSTE_SEITE = 50;
 
 type Lauf = Awaited<ReturnType<typeof getAbrufprotokoll>>["eintraege"][number];
@@ -297,6 +295,7 @@ function BezugZeile({ bezug }: { bezug: AbrufBezug }) {
       </li>
     );
   }
+  if (bezug.art === "konto_offen") return <li>{bezug.kontoName} · nicht abgerufen</li>;
   const zeitraum = protokollZeitraum(bezug.von, bezug.bis);
   return (
     <li>

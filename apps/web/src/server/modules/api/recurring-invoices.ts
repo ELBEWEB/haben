@@ -1,6 +1,8 @@
 import { invoiceRecurrenceDueDate, invoiceRecurrenceSchedule, mitFestemSatz, zahlungsVorgabe } from "@haben/core";
 import { z } from "zod";
+import { kontaktReferenzen, referenzWerte } from "../../../lib/referenzen.ts";
 import {
+  arbeitsanteilIssues,
   createRecurring,
   deleteRecurring,
   listRecurring,
@@ -11,16 +13,29 @@ import {
   type RecurringInvoice,
 } from "../rechnungen/index.ts";
 import { getContact, loadCompany } from "../stammdaten/index.ts";
+import { mitCustomFields } from "./custom-fields-schema.ts";
 import { fail, noContent, notFound, ok, validate, type ApiRequest, type ApiResult } from "./http.ts";
 import { kundenSteuer } from "./kontakt-steuer.ts";
 import type { ApiRoute } from "./routes.ts";
-import { invoiceSchema, isoDate, page, pageQuery, requestSchemas, responseSchemas, timestamp } from "./schemas.ts";
+import { referenzAusgabe, referenzEingabe } from "./referenzen-schemas.ts";
+import { invoiceSchema, isoDate, lineInputSchema, lineSchema, optional, page, pageQuery, requestSchemas, responseSchemas, timestamp } from "./schemas.ts";
+import { BELEG_POSITIONEN_MAX } from "../../../lib/belegpositionsgrenze.ts";
+
+/** Positionen wie in der Oberfläche, dazu die Werte zu Pflichtfeldern wie an der Rechnung (#1142) */
+const recurringLines = z
+  .array(recurringPatchSchema.shape.lines.unwrap().element.extend({ customFields: lineInputSchema.shape.customFields }))
+  .min(1, "Mindestens eine Position")
+  .max(BELEG_POSITIONEN_MAX)
+  .superRefine(arbeitsanteilIssues)
+  .transform(mitCustomFields);
 
 const recurringCreateSchema = recurringInputSchema
-  // Gegliederte Nummern (#2259), Markenprofil (#245) und Ansprechpartner (#3465) setzt nur die Oberfläche
-  .omit({ active: true, mode: true, sendByMail: true, groupedNumbering: true, letterheadProfileId: true, contactPersonId: true })
+  // Gegliederte Nummern (#2259), Markenprofil (#245), Ansprechpartner (#3465) und Laufzeit (#4050) setzt nur die Oberfläche
+  .omit({ active: true, mode: true, sendByMail: true, groupedNumbering: true, letterheadProfileId: true, contactPersonId: true, laufzeit: true, quoteId: true })
   .extend({
-    lines: recurringPatchSchema.shape.lines.unwrap(),
+    lines: recurringLines,
+    // Bestellung und Vertrag ohne Angabe vom Kunden (#688)
+    ...optional(referenzEingabe),
     format: recurringInputSchema.shape.format.optional(),
     paymentTermDays: recurringInputSchema.shape.paymentTermDays
       .optional()
@@ -39,7 +54,7 @@ const recurringCreateSchema = recurringInputSchema
   .register(requestSchemas, { id: "RecurringInvoiceCreate" });
 
 const recurringCreatedSchema = z.object({ id: z.uuid(), active: z.literal(false), url: z.url() }).register(responseSchemas, { id: "RecurringInvoiceCreated" });
-recurringPatchSchema.register(requestSchemas, { id: "RecurringInvoicePatch" });
+const recurringChangeSchema = recurringPatchSchema.extend({ lines: recurringLines.optional() }).register(requestSchemas, { id: "RecurringInvoicePatch" });
 const recurringUpdatedSchema = recurringCreatedSchema.clone().register(responseSchemas, { id: "RecurringInvoiceUpdated" });
 const NOT_FOUND = "Vorlage nicht gefunden.";
 
@@ -48,7 +63,7 @@ const NOT_FOUND = "Vorlage nicht gefunden.";
 const RECURRING_STATUS = ["aktiv", "pausiert", "beendet"] as const;
 type RecurringStatus = (typeof RECURRING_STATUS)[number];
 
-const recurringLineSchema = invoiceSchema.shape.lines.element.omit({ position: true, net: true });
+const recurringLineSchema = lineSchema.omit({ position: true, net: true });
 
 const recurringInvoiceSchema = z
   .object({
@@ -69,6 +84,7 @@ const recurringInvoiceSchema = z
     format: recurringInputSchema.shape.format,
     paymentTermDays: z.number().int(),
     paymentMethod: recurringInputSchema.shape.paymentMethod.removeDefault(),
+    ...referenzAusgabe,
     intro: z.string(),
     note: z.string(),
     taxTreatment: invoiceSchema.shape.taxTreatment,
@@ -115,6 +131,7 @@ function recurringOut(recurring: RecurringInvoice, customer: string, baseUrl: st
     format: recurring.format,
     paymentTermDays: recurring.paymentTermDays,
     paymentMethod: recurring.paymentMethod,
+    ...referenzWerte(recurring),
     intro: recurring.intro,
     note: recurring.note,
     taxTreatment: recurring.taxTreatment,
@@ -130,6 +147,7 @@ function recurringOut(recurring: RecurringInvoice, customer: string, baseUrl: st
       unitPrice: line.unitPrice,
       taxRate: line.taxRate,
       arbeitskosten: line.arbeitskosten ?? false,
+      arbeitsanteil: line.arbeitsanteil ?? null,
       heading: line.heading ?? "",
       textAfter: line.textAfter ?? "",
       subtotalAfter: line.subtotalAfter ?? false,
@@ -172,6 +190,7 @@ async function createRecurringInvoiceHandler(request: ApiRequest): Promise<ApiRe
   // Umsatzsteuer des Kunden (#2512): Eigene Angaben zu Vorschrift und Hinweis gehen vor
   const steuer = await kundenSteuer(contact, request.body);
   const { id } = await createRecurring(request.actor, {
+    ...kontaktReferenzen(contact),
     ...data,
     ...(steuer && {
       taxDetails: data.taxDetails ?? steuer.taxDetails,
@@ -190,7 +209,7 @@ async function createRecurringInvoiceHandler(request: ApiRequest): Promise<ApiRe
 }
 
 async function updateRecurringInvoiceHandler(request: ApiRequest): Promise<ApiResult> {
-  const parsed = validate(recurringPatchSchema, request.body);
+  const parsed = validate(recurringChangeSchema, request.body);
   if ("failure" in parsed) return parsed.failure;
   try {
     const updated = await patchPausedRecurring(request.actor, request.params.id!, parsed.data);
@@ -252,12 +271,12 @@ export const RECURRING_INVOICE_ROUTES: ApiRoute[] = [
     tag: "Rechnungen",
     summary: "Pausierte Vorlage für wiederkehrende Rechnungen ändern",
     description:
-      "Ändert die angegebenen Felder. lines ersetzt alle Positionen einer Vorlage ohne Kostenstellenzuordnung. Je nach Steuerbehandlung leitet Haben Preisart und Befreiungshinweis ab. Aktivierung, Ablaufmodus und E-Mail-Versand bleiben unverändert, der Ansprechpartner nur beim selben Kunden: Ein anderer contactId entfernt ihn.",
+      "Ändert die angegebenen Felder. lines ersetzt alle Positionen einer Vorlage ohne eigene Kostenstellenwahl. Je nach Steuerbehandlung leitet Haben Preisart und Befreiungshinweis ab. Aktivierung, Ablaufmodus und E-Mail-Versand bleiben unverändert, der Ansprechpartner nur beim selben Kunden: Ein anderer contactId entfernt ihn.",
     requestBody: "RecurringInvoicePatch",
     responses: { 200: { schema: "RecurringInvoiceUpdated", description: "Vorlage geändert; url führt zur Vorlage in Haben" } },
     errors: {
       409: "Die Vorlage ist aktiv",
-      422: "Das Enddatum liegt vor dem nächsten Termin, ein Datum liegt außerhalb des Kalenders oder Positionen mit Kostenstellen würden ersetzt",
+      422: "Das Enddatum liegt vor dem nächsten Termin, ein Datum liegt außerhalb des Kalenders oder Positionen mit eigenen Kostenstellen oder „Ohne Kostenstelle“ würden ersetzt",
     },
     handler: updateRecurringInvoiceHandler,
   },

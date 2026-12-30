@@ -1,5 +1,6 @@
 import {
   accentPalette,
+  briefpapierRaender,
   DEFAULT_ACCENT,
   DEFAULT_OPTIONS,
   eingebautesLayout,
@@ -48,12 +49,26 @@ function legalPosition(letterhead: Letterhead, layout: ReturnType<typeof katalog
   return stelle === "rand" ? gewaehlt : stelle;
 }
 
+/**
+ * Eigene Ränder neben dem Briefpapier (#665), nur wo eines hinterlegt ist. Ein eingebautes Layout mit Randspalte füllt das
+ * Blatt bis zum rechten Rand und behält seinen Satzspiegel.
+ */
+function eigeneRaender(letterhead: Letterhead, layout: ReturnType<typeof katalogLayout>["layout"], optionen: Record<string, string>) {
+  if (!letterhead.background && !letterhead.backgroundPdf) return {};
+  if (letterhead.layout && legalStelle(layout, optionen, "layout") === "rand") return {};
+  const raender = briefpapierRaender(letterhead.options ?? DEFAULT_OPTIONS);
+  return raender ? { marginLeft: raender.links, marginRight: raender.rechts } : {};
+}
+
 /** Daten für die Vorlage mit dem Briefkopf: Akzentfarbe und passende Grautöne immer, das Logo als Dateiname neben der Vorlage */
 export function templateInputs(data: object, letterhead: Letterhead): object {
   const { logo, background, options = DEFAULT_OPTIONS } = letterhead;
   const { layout, optionen } = katalogLayout(letterhead);
   const size = LOGO_SIZES[options.logoSize];
-  const stelle = logoStelle(layout, optionen, options.logoPosition);
+  // Ein eigenes Layout, das sich selbst beschreibt (#1472), nennt Stellen und Optionen wie der Katalog
+  const eigenes = letterhead.eigenesLayout;
+  const wahl = eigenes ? layoutOptionen(eigenes.angabe, eigenes.optionen) : optionen;
+  const stelle = logoStelle(eigenes?.angabe ?? layout, wahl, options.logoPosition);
   const look = {
     logoHeight: size.height,
     logoWidth: size.width,
@@ -61,11 +76,12 @@ export function templateInputs(data: object, letterhead: Letterhead): object {
     logoPosition: stelle,
     foldMarks: options.foldMarks,
     backgroundPages: options.backgroundPages,
+    ...eigeneRaender(letterhead, layout, optionen),
     legalPosition: legalPosition(letterhead, layout, optionen),
     // Ältere gespeicherte Gestaltung kennt die Wahl nicht (#2046)
     footerAlign: options.footerAlign ?? "oben",
-    // Feldvertrag: leer bei eigenen Layouts; die tragen kein eingebautes Layout im Briefkopf (withCustomLayout)
-    options: letterhead.layout ? optionen : {},
+    // Feldvertrag: leer bei eigenen Layouts, die keine Optionen nennen; die tragen kein eingebautes Layout im Briefkopf (withCustomLayout)
+    options: letterhead.layout || eigenes ? wahl : {},
   };
   // „Wie im Layout“: Schrift und Akzentfarbe aus den Vorgaben des Layouts, eine eigene Wahl gilt immer
   const vorgaben = layoutVorgaben(layout, optionen);

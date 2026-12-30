@@ -133,6 +133,7 @@ describe.skipIf(!testDatabaseUrl)("REST-API GET /uebersicht und /offene-posten (
         gross: 11_900,
         open: 11_900,
         daysOverdue: expect.any(Number),
+        installment: null,
       },
     ]);
     expect(posten.receivables.data[0]!.daysOverdue).toBeGreaterThan(0);
@@ -144,9 +145,11 @@ describe.skipIf(!testDatabaseUrl)("REST-API GET /uebersicht und /offene-posten (
     await offeneRechnung("2026-09-01");
     const neu = await offeneRechnung(today);
     // Verbindlichkeiten wie gebuchte Belege mit Zahlung per Bank: einer seit März 2026 fällig, einer erst 2099. Erfunden.
-    await sql`insert into documents (filename, sha256, mime_type, size, status, payment, supplier_name, invoice_number, category, document_date, due_date, net, tax, gross)
-      values ('alt.pdf', 'sha-alt', 'application/pdf', 1, 'gebucht', 'bank', 'Nordlicht Technik GmbH', 'R-ALT', 'telefon', '2026-03-01', '2026-03-31', 20000, 0, 20000),
-             ('neu.pdf', 'sha-neu', 'application/pdf', 1, 'gebucht', 'bank', 'Nordlicht Technik GmbH', 'R-NEU', 'telefon', '2026-03-01', '2099-01-31', 5000, 0, 5000)`;
+    await sql`with beleg as (insert into documents (filename, sha256, mime_type, size, status, payment, supplier_name, invoice_number, document_date, due_date, net, tax, gross)
+      values ('alt.pdf', 'sha-alt', 'application/pdf', 1, 'gebucht', 'bank', 'Nordlicht Technik GmbH', 'R-ALT', '2026-03-01', '2026-03-31', 20000, 0, 20000),
+             ('neu.pdf', 'sha-neu', 'application/pdf', 1, 'gebucht', 'bank', 'Nordlicht Technik GmbH', 'R-NEU', '2026-03-01', '2099-01-31', 5000, 0, 5000)
+      returning id, net, tax)
+      insert into document_splits (document_id, position, category, tax_rate, net, tax) select id, 1, 'telefon', 0, net, tax from beleg`;
 
     const posten = schemas.openItemsSchema.parse((await get(t, "/offene-posten")).json);
     expect(posten.receivables).toMatchObject({ sum: 23_800, overdueSum: 11_900, total: 2 });
@@ -258,10 +261,12 @@ describe.skipIf(!testDatabaseUrl)("REST-API GET /uebersicht und /offene-posten (
         lines: [{ description: "Behandlung", quantity: 1000, unit: "Stk.", unitPrice: 10_000, taxRate: 1900 }],
       }),
     );
-    await sql`insert into documents (filename, sha256, mime_type, size, status, payment, supplier_name, invoice_number, category, document_date, due_date, net, tax, gross)
-      values ('p1.pdf', 'sha-p1', 'application/pdf', 1, 'neu', 'bank', 'Nordlicht Technik GmbH', 'R-P1', 'telefon', '2026-03-01', '2026-03-31', 1000, 0, 1000),
-             ('p2.pdf', 'sha-p2', 'application/pdf', 1, 'neu', 'bank', 'Nordlicht Technik GmbH', 'R-P2', 'telefon', '2026-03-01', '2026-03-31', 1000, 0, 1000),
-             ('g1.pdf', 'sha-g1', 'application/pdf', 1, 'gebucht', 'bank', 'Nordlicht Technik GmbH', 'R-G1', 'telefon', '2026-03-01', '2026-03-31', 1000, 0, 1000)`;
+    await sql`with beleg as (insert into documents (filename, sha256, mime_type, size, status, payment, supplier_name, invoice_number, document_date, due_date, net, tax, gross)
+      values ('p1.pdf', 'sha-p1', 'application/pdf', 1, 'neu', 'bank', 'Nordlicht Technik GmbH', 'R-P1', '2026-03-01', '2026-03-31', 1000, 0, 1000),
+             ('p2.pdf', 'sha-p2', 'application/pdf', 1, 'neu', 'bank', 'Nordlicht Technik GmbH', 'R-P2', '2026-03-01', '2026-03-31', 1000, 0, 1000),
+             ('g1.pdf', 'sha-g1', 'application/pdf', 1, 'gebucht', 'bank', 'Nordlicht Technik GmbH', 'R-G1', '2026-03-01', '2026-03-31', 1000, 0, 1000)
+      returning id, net, tax)
+      insert into document_splits (document_id, position, category, tax_rate, net, tax) select id, 1, 'telefon', 0, net, tax from beleg`;
 
     const stand = schemas.overviewSchema.parse((await get(await token(["uebersicht:lesen"]), "/uebersicht")).json);
     expect(stand.invoices).toMatchObject({ drafts: 1, openCount: 0, openSum: 0 });
@@ -287,5 +292,16 @@ describe.skipIf(!testDatabaseUrl)("REST-API GET /uebersicht und /offene-posten (
     const stand = schemas.overviewSchema.parse((await get(await token(["uebersicht:lesen"]), "/uebersicht")).json);
     expect(stand.vatReturn).toBeNull();
     expect(stand.vatPeriod).toMatch(/^\d{4}-(\d{2}|Q[1-4])$/);
+
+    // Schuldet er im selben Zeitraum selbst Steuer, etwa für eine Leistung aus Irland (§ 18 Abs. 4a UStG), steht sie da
+    await sql.begin(async (tx) => {
+      const [e] = await tx`insert into journal_entries (date, description, source_type, source_id, kontenrahmen)
+        values (${`${stand.vatPeriod}-01`}, 'Hosting aus Irland', 'import', gen_random_uuid(), 'SKR03') returning id`;
+      await tx`insert into journal_lines (entry_id, account, debit, credit, tax_code) values
+        (${e!.id}, '3123', 100000, 0, 'RC13bEU'), (${e!.id}, '3123', 19000, 0, 'keineVSt'), (${e!.id}, '1787', 0, 19000, null), (${e!.id}, '1600', 0, 100000, null)`;
+      await tx`update journal_entries set locked_at = now() where id = ${e!.id}`;
+    });
+    const mitSteuer = schemas.overviewSchema.parse((await get(await token(["uebersicht:lesen"]), "/uebersicht")).json);
+    expect(mitSteuer.vatReturn).toMatchObject({ status: "missing", payable: 19_000 });
   });
 });

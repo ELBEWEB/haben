@@ -1,9 +1,9 @@
-import { parseDateSearch, parseEuro } from "@haben/core";
+import { ohneUnsichtbares, parseDateSearch, parseEuro } from "@haben/core";
 import { saetzeOhnePosition } from "./-beleg-pruefung.ts";
 import type { DocumentFormState } from "./-beleg-zustand.ts";
 
 /**
- * Das Feld, das ein angeklickter Wort der Vorschau füllt (#2289): Lieferant, Rechnungsnummer, Belegdatum, Gesamt laut
+ * Das Feld, das ein gewähltes Wort der Vorschau füllt (#2289): Lieferant, Rechnungsnummer, Belegdatum, Gesamt laut
  * Beleg oder die Umsatzsteuer laut Beleg eines Satzes (`satz:1900` für 19 %)
  */
 export type WortZiel = "lieferant" | "nummer" | "datum" | "gesamt" | `satz:${number}`;
@@ -25,7 +25,8 @@ export function gewaehltesZiel(gewaehlt: WortZiel, saetze: readonly number[]): W
 
 /** Der Text, den das Wort in das Feld setzt; null, wenn das Wort dafür nicht passt */
 export function wortAlsWert(ziel: WortZiel, wort: string): string | null {
-  const text = wort.trim();
+  // Was man im Beleg nicht sieht, soll nicht im Feld stehen
+  const text = ohneUnsichtbares(wort).trim();
   if (text === "") return null;
   if (ziel === "lieferant" || ziel === "nummer") return text;
   if (ziel === "datum") return parseDateSearch(text);

@@ -122,7 +122,9 @@ describe("Angaben aus der REST-API zum Vorschlag", () => {
   });
 
   it("ein erkanntes Storno nimmt keine Angaben an", () => {
-    const storno = aus({ cancels: { invoiceId: "x", number: "2026-034", issueDate: "2026-10-02", gross: 1, contactName: null, problem: null } });
+    const storno = aus({
+      cancels: { invoiceId: "x", documentType: null, number: "2026-034", issueDate: "2026-10-02", gross: 1, contactName: null, problem: null },
+    });
     expect(mitAngaben(storno, angaben)).toBe(storno);
   });
 
@@ -170,6 +172,10 @@ describe("Angaben aus der REST-API zum Vorschlag", () => {
       "Die REST-API nennt Rechnungsdatum 25.09.2026, die E-Rechnung 30.09.2026; vorgeschlagen ist der Wert aus der E-Rechnung.",
     ]);
     expect(result.issueDate).toBe("2026-09-30");
+    // Bei einer E-Rechnung vom Typ 389 heißt es wie im Formular (#3744)
+    expect(mitAngaben({ ...xml, art: "gutschrift" }, { issueDate: "2026-09-25" }).warnings).toEqual([
+      "Die REST-API nennt Gutschriftdatum 25.09.2026, die E-Rechnung 30.09.2026; vorgeschlagen ist der Wert aus der E-Rechnung.",
+    ]);
   });
 });
 
@@ -217,5 +223,22 @@ describe("Verkauf aus dem Anlagevermögen (#2873)", () => {
 
   it("nimmt nur ja oder nein an", () => {
     expect(foreignInvoiceAngabenSchema.safeParse({ assetDisposal: "ja" }).success).toBe(false);
+  });
+});
+
+describe("Privatkunde im EU-Ausland (#3656)", () => {
+  const euConsumer = { isPrivateCustomer: true, supplyKind: "electronic_or_distance" as const };
+
+  it("kommt mit und ohne E-Rechnung aus den Angaben; ohne Angabe bleibt die Frage offen", () => {
+    const xml = aus({ number: "SHOP-1001", issueDate: "2026-09-25", dueDate: "2026-10-09" });
+    expect(mitAngaben(leer, foreignInvoiceAngabenSchema.parse({ euConsumer })).euConsumer).toEqual(euConsumer);
+    expect(mitAngaben(xml, foreignInvoiceAngabenSchema.parse({ euConsumer })).euConsumer).toEqual(euConsumer);
+    expect(mitAngaben(xml, foreignInvoiceAngabenSchema.parse({ number: "SHOP-1001" })).euConsumer).toBeUndefined();
+  });
+
+  it("nimmt die Art der Leistung nur zu einem Privatkunden an", () => {
+    expect(foreignInvoiceAngabenSchema.safeParse({ euConsumer: { isPrivateCustomer: false, supplyKind: "virtual_event" } }).success).toBe(false);
+    // docs/api-weitere-rechnungen.md: Unbekannte Felder ergeben 400, auch hier
+    expect(foreignInvoiceAngabenSchema.safeParse({ euConsumer: { ...euConsumer, privateCustomer: true } }).success).toBe(false);
   });
 });

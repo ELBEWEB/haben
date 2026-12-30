@@ -1,14 +1,19 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import { requireFreshLogin } from "../frische-anmeldung.ts";
 import {
+  bounceCheckStatus,
   deleteMailSettings,
   lastMails,
   mailPreferencesSchema,
   saveMailPreferences,
   mailSettingsSchema,
   mailSettingsSummary,
+  mailSignatureSchema,
   mailTemplatesSchema,
+  mailTargetChanged,
   saveMailSettings,
+  saveMailSignature,
   saveMailTemplates,
   sendTestMail,
   SMTP_PRESETS,
@@ -24,6 +29,8 @@ export const getMailSettings = createServerFn({ method: "GET" })
     systemRecipient: await systemRecipient(),
     presets: SMTP_PRESETS,
     last: await lastMails(),
+    /** Suche nach Zustellberichten (#4222) */
+    bounceCheck: await bounceCheckStatus(),
     /** Vorgabe für den Absendernamen, solange keiner eingetragen ist */
     companyName: (await loadCompany()).name,
   }));
@@ -37,10 +44,20 @@ export const saveMailTemplatesFn = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+/** Karte „Signatur“ (#4021): Signatur und Schalter für das Logo, dazu die der Markenprofile, ohne den Zugang */
+export const saveMailSignatureFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(mailSignatureSchema)
+  .handler(async ({ data, context }) => {
+    await saveMailSignature(context.user.id, data);
+    return { ok: true };
+  });
+
 export const saveMail = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(mailSettingsSchema)
   .handler(async ({ data, context }) => {
+    if (await mailTargetChanged(data)) requireFreshLogin(context.user.signedInAt, "Den E-Mail-Zugang änderst du");
     await saveMailSettings(context.user.id, data);
     return { ok: true };
   });

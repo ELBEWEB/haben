@@ -49,6 +49,8 @@ describe.skipIf(!testDatabaseUrl)("Korrektur zu einer Rechnung vor dem Start üb
       const a = ACCOUNTS[kontenrahmen];
       const kunde = await firma({ kontenrahmen, versteuerung });
       const { id } = await uebernehmen(kunde, await datei());
+      const { paymentsReportVat } = await import("./invoice-tax.ts");
+      expect(await paymentsReportVat({ id, issueDate: korrekturdatum, correctsId: null })).toBe(true);
       expect(await m.sql`select source from file_texts where invoice_id = ${id}`).toEqual([{ source: "pdf-textebene" }]);
       expect(
         await m.sql`select kind, status, corrects_id, external_source, reduction_rule, tax_treatment, net, tax, gross, service_date::text
@@ -219,6 +221,13 @@ describe.skipIf(!testDatabaseUrl)("Korrektur zu einer Rechnung vor dem Start üb
     await uebernehmen(kunde, await datei());
     await expect(uebernehmen(kunde, await datei())).rejects.toThrow(/SHOP-S-1042 gibt es in Haben schon/);
     await integrity();
+  }, 60_000);
+
+  it("übernimmt die Referenzen der Korrektur aus der E-Rechnung (#688)", async () => {
+    const kunde = await firma({ kontenrahmen: "SKR03", versteuerung: "soll" });
+    const { id } = await uebernehmen(kunde, await datei({ references: { buyerOrder: "PO-77812", contract: "RV-7", project: "P-4711" } }));
+    const [beleg] = await m.sql`select buyer_order_reference, contract_reference, project_reference from invoices where id = ${id}`;
+    expect(beleg).toEqual({ buyer_order_reference: "PO-77812", contract_reference: "RV-7", project_reference: "P-4711" });
   }, 60_000);
 
   // #3293: Die Meldung gehört ans Feld „Kunde“; der Vorschlag nennt die Belegart für die Aufschrift des Knopfs

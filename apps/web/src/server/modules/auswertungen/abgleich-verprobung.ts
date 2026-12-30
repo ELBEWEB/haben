@@ -70,6 +70,7 @@ export async function journalBuchungen(from: string, to: string, q: Db | Tx = db
     .where(and(gte(e.date, from), lt(e.date, to), ne(e.sourceType, "eroeffnung")));
   const byEntry = new Map<string, JournalBuchung>();
   const taxes = invoiceTaxReader(q);
+  await taxes.preload(rows.map((r) => r.invoiceId));
   for (const r of rows) {
     let buchung = byEntry.get(r.id);
     if (!buchung) {
@@ -118,7 +119,7 @@ export function verprobungsZeilen(
 ): { posten: string; schluessel: string; journal: Cents; erwartet: Cents; beleg: boolean }[] {
   const months = new Set(monthsOfPeriod(period).map((m) => m.month));
   return buchungen
-    .filter((b) => months.has(b.month) && b.sourceType !== "asset" && b.sourceType !== "fahrzeug")
+    .filter((b) => months.has(b.month) && !["asset", "fahrzeug", "fahrtenbuch"].includes(b.sourceType))
     .flatMap((b) =>
       // Belege und Zahlungen alter Versionen liest journalBuchungen schon mit der Bemessungsgrundlage wie heute
       verprobeBuchung(b.kontenrahmen, b.versteuerung ?? versteuerung, b.zeilen).map((a) => ({

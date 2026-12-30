@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { authMiddleware } from "../middleware.ts";
+import { authMiddleware, verkaufMiddleware } from "../middleware.ts";
 import { today } from "../today.ts";
 import { detailId } from "./schemas.ts";
 import {
@@ -11,6 +11,7 @@ import {
   createServiceEntry,
   deleteServiceEntry,
   listEntryCustomers,
+  listHourArticles,
   listServiceEntries,
   previewBilling,
   serviceEntrySchema,
@@ -21,6 +22,7 @@ import {
 /** Leistungseinträge (#417): Liste mit Filter, Anlegen, Ändern, Löschen */
 const filterSchema = z.object({
   contactId: z.uuid().optional(),
+  articleId: z.uuid().optional(),
   from: z.iso.date().optional(),
   to: z.iso.date().optional(),
   status: z.enum(["offen", "abgerechnet", "nicht-abrechenbar"]).optional(),
@@ -29,16 +31,17 @@ const filterSchema = z.object({
 });
 
 export const getServiceEntries = createServerFn({ method: "GET" })
-  .middleware([authMiddleware])
+  .middleware([verkaufMiddleware])
   .validator(filterSchema)
   .handler(async ({ data }) => ({
     entries: await listServiceEntries(data),
     customers: await listEntryCustomers(),
+    articles: await listHourArticles(),
   }));
 
 /** Kontaktseite (#1557): Zahl der Einträge und offene, abrechenbare Zeit des Kunden; eine kaputte Adresse gibt 404 wie die übrigen Loader */
 export const getContactServiceSummary = createServerFn({ method: "GET" })
-  .middleware([authMiddleware])
+  .middleware([verkaufMiddleware])
   .validator(detailId)
   .handler(({ data }) => serviceSummaryOfContact(data));
 
@@ -63,18 +66,18 @@ export const removeServiceEntry = createServerFn({ method: "POST" })
 
 /** Was Abrechnen für die gewählten Einträge anlegen würde; POST, weil viele Kennungen nicht in die Adresse passen */
 export const getBillingPreview = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([verkaufMiddleware])
   .validator(billingSchema)
   .handler(async ({ data }) => previewBilling(data));
 
 /** Legt aus den gewählten offenen Einträgen einen Rechnungsentwurf an (Datum: heute, deutsche Zeit) */
 export const billEntries = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([verkaufMiddleware])
   .validator(billingSchema)
   .handler(async ({ data, context }) => billServiceEntries(context.user.id, data, today()));
 
 /** Mehrere Kunden in einem Durchgang (#2552): je Kunde ein Entwurf; wo es nicht geht, steht der Grund im Ergebnis */
 export const billManyEntries = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([verkaufMiddleware])
   .validator(billManySchema)
   .handler(async ({ data, context }) => billManyCustomers(context.user.id, data, today()));

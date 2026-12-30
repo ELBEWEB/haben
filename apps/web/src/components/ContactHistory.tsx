@@ -5,8 +5,10 @@ import { legacySource } from "../lib/altbestand.ts";
 import { formatDate } from "../lib/format.ts";
 import { invoiceTitle } from "../lib/invoice.ts";
 import type { ContactHistoryRow, ContactHistorySection } from "../server/modules/archiv/index.ts";
+import type { ContactTopUp } from "../server/modules/bank/index.ts";
 import { belegArt } from "./ContactHistoryArt.ts";
 import { LEGACY_TYPES } from "./archiv/LegacyVouchers.tsx";
+import { ContactTopUps } from "./ContactTopUps.tsx";
 import { DocumentStatus } from "./DocumentStatus.tsx";
 import { InvoiceStatus } from "./InvoiceStatus.tsx";
 import { YearBars } from "./YearBars.tsx";
@@ -19,7 +21,7 @@ const TEXT = {
     years: "Umsatz je Jahr",
     list: "Rechnungen",
     intro:
-      "Festgeschriebene Rechnungen aus Haben und aus dem Archiv des Umzugs, je Jahr nach Rechnungsdatum. Storno, Korrektur und Gutschrift mindern im Jahr ihres Datums. Eine Übersicht, keine EÜR.",
+      "Festgeschriebene Rechnungen aus Haben und aus dem Archiv des Umzugs, je Jahr nach Rechnungsdatum. Storno, Korrektur und Gutschriften an den Kunden mindern im Jahr ihres Datums; eine Gutschrift, die der Kunde ausgestellt hat, zählt wie eine Rechnung. Eine Übersicht, keine EÜR.",
     empty: "Noch keine festgeschriebenen Rechnungen an diesen Kontakt.",
     none: "Keine Rechnungen in",
   },
@@ -36,7 +38,8 @@ const TEXT = {
 
 /**
  * Rechnungen (Kunde) und Belege (Lieferant) des Kontakts mit Summen je Jahr, aus Haben und dem Altbestand (#587).
- * Ein Abschnitt erscheint mit der Rolle oder sobald es Einträge gibt, damit nichts versteckt bleibt.
+ * Ein Abschnitt erscheint mit der Rolle oder sobald es Einträge gibt, damit nichts versteckt bleibt; das Restguthaben (#4124) nur mit
+ * Aufladungen, denn die meisten Lieferanten haben keine.
  */
 export function ContactHistory({
   contactId,
@@ -47,14 +50,15 @@ export function ContactHistory({
   contactId: string;
   isCustomer: boolean;
   isSupplier: boolean;
-  history: { sales: ContactHistorySection; purchases: ContactHistorySection };
+  history: { sales: ContactHistorySection; purchases: ContactHistorySection; topUps: ContactTopUp[] };
 }) {
   const showSales = isCustomer || history.sales.years.length > 0;
   const showPurchases = isSupplier || history.purchases.years.length > 0;
-  if (!showSales && !showPurchases) return null;
+  if (!showSales && !showPurchases && history.topUps.length === 0) return null;
   return (
     <div className="stack contact-history">
       {showSales && <HistorySection contactId={contactId} id="umsatz" section={history.sales} />}
+      {history.topUps.length > 0 && <ContactTopUps topUps={history.topUps} />}
       {showPurchases && <HistorySection contactId={contactId} id="ausgaben" section={history.purchases} />}
     </div>
   );
@@ -177,7 +181,11 @@ function Entries({ rows, label }: { rows: ContactHistoryRow[]; label: string }) 
       </div>
       {rows.map((row) => (
         <EntryLink key={row.id} row={row}>
-          <div className="small">{formatDate(row.date)}</div>
+          <div className="small">
+            {formatDate(row.date)}
+            {/* Am Handy fehlt die Spalte „Art“, eine Gutschrift (#3744) steht dort neben dem Datum */}
+            {row.kind === "rechnung" && row.documentType && <span className="contact-entry-art"> · {entryKind(row, kontenrahmen)}</span>}
+          </div>
           <div className="mono small ellipsis">{entryNumber(row)}</div>
           <div className="small ellipsis">{entryKind(row, kontenrahmen)}</div>
           <div className={row.counts ? "num" : "num muted"}>{formatEuro(row.net)}</div>
@@ -218,7 +226,7 @@ function entryNumber(row: ContactHistoryRow): string {
 }
 
 function entryKind(row: ContactHistoryRow, kontenrahmen: Kontenrahmen): string {
-  if (row.kind === "rechnung") return invoiceTitle(row.invoiceKind, row.variant);
+  if (row.kind === "rechnung") return invoiceTitle(row.invoiceKind, row.variant, row.documentType);
   if (row.kind === "archiv") return LEGACY_TYPES[row.type] ?? row.type;
   return belegArt(row, kontenrahmen);
 }

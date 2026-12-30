@@ -1,0 +1,113 @@
+/* Seite „Entwürfe freigeben“ (#2638) */
+/* Die Raster richten sich nach der Breite der Tabelle, nicht des Fensters (DESIGN.md, „Listen aus Zeilen im Raster“) */
+.freigabe-tabelle {
+  container-type: inline-size;
+}
+/* Volle Tabelle ab 780 px: feste Spalten 538 px, Abstände und Innenrand rund 80 px, bleiben für den Kunden mindestens 160 px */
+.freigabe-zeile {
+  grid-template-columns: 28px minmax(160px, 1fr) 170px 110px 110px 120px;
+}
+.freigabe-zeile > *,
+.freigabe-grund > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.freigabe-grund {
+  grid-template-columns: minmax(160px, 1fr) minmax(0, 2fr);
+  padding-block: 8px;
+}
+/* Ohne Netto und Steuer, die Summen stehen darüber */
+@container (max-width: 779px) {
+  .freigabe-zeile {
+    grid-template-columns: 28px minmax(160px, 1fr) 150px 110px;
+  }
+  .freigabe-zeile > :nth-child(4),
+  .freigabe-zeile > :nth-child(5) {
+    display: none;
+  }
+}
+@container (max-width: 519px) {
+  .freigabe-zeile {
+    grid-template-columns: 28px minmax(0, 1fr) auto;
+    padding-block: 8px;
+  }
+  .freigabe-zeile > :nth-child(3) {
+    display: none;
+  }
+  .freigabe-grund {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .freigabe-grund.head > :last-child {
+    display: none;
+  }
+}
+.freigabe-fortschritt progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--accent);
+}
+.freigabe-summe {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+.freigabe-summe dt {
+  font-size: 13px;
+  color: var(--muted);
+}
+.freigabe-summe dd {
+  margin: 0;
+  font-weight: 500;
+}
+/* Seite „Zahlungserinnerungen freigeben“ (#4064): Rechnung und Empfänger teilen sich, was Datum und Betrag übrig lassen */
+.erinnerung-zeile {
+  grid-template-columns: 28px minmax(160px, 1fr) minmax(160px, 1fr) 100px 120px;
+}
+.erinnerung-zeile > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.erinnerung-zeile:not(.head) {
+  row-gap: 4px;
+  padding-block: 8px;
+}
+/* Der Grund steht unter der Zeile, neben dem Kästchen */
+.erinnerung-grund {
+  grid-column: 2 / -1;
+}
+.erinnerung-faellig {
+  display: none;
+}
+/* Empfänger und Fälligkeit unter der Rechnung, der Betrag rechts daneben */
+@container (max-width: 639px) {
+  .erinnerung-zeile {
+    grid-template-columns: 28px minmax(0, 1fr) auto;
+    grid-template-areas: "wahl rechnung offen" ". empfaenger empfaenger" ". faellig faellig";
+  }
+  .erinnerung-zeile > :nth-child(1) {
+    grid-area: wahl;
+  }
+  .erinnerung-zeile > :nth-child(2) {
+    grid-area: rechnung;
+  }
+  .erinnerung-zeile > :nth-child(3) {
+    grid-area: empfaenger;
+  }
+  .erinnerung-zeile > :nth-child(4) {
+    grid-area: faellig;
+  }
+  .erinnerung-zeile > :nth-child(5) {
+    grid-area: offen;
+  }
+  .erinnerung-zeile.head {
+    grid-template-areas: "wahl rechnung offen";
+  }
+  .erinnerung-zeile.head > :is(:nth-child(3), :nth-child(4)) {
+    display: none;
+  }
+  .erinnerung-faellig {
+    display: inline;
+  }
+}

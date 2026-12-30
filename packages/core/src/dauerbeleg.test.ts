@@ -279,7 +279,12 @@ describe("Dauerbelege: Prüfung der Vorlage", () => {
           { taxRate: 1900, net: 2, tax: 0, category: "telefon" },
         ],
       }),
-    ).toContain("Jeder Steuersatz nur einmal je Kategorie.");
+    ).toContain("Jeder Steuersatz nur einmal je Kategorie oder eigenem Konto.");
+    // Ein eigenes Konto steht für sich: neben seiner Kategorie und neben einem anderen Konto, aber nicht doppelt (#3673)
+    const amKonto = (...konten: (string | null)[]) =>
+      dauerbelegProbleme({ ...vorlage, amounts: konten.map((ownAccountId) => ({ taxRate: 1900, net: 100, tax: 19, category: "telefon", ownAccountId })) });
+    expect(amKonto(null, "mobilfunk", "festnetz")).toEqual([]);
+    expect(amKonto("mobilfunk", "mobilfunk")).toEqual(["Jeder Steuersatz nur einmal je Kategorie oder eigenem Konto."]);
     // Eine Entnahmezeile steht neben der betrieblichen Zeile mit demselben Satz (#1975)
     expect(
       dauerbelegProbleme({
@@ -298,6 +303,12 @@ describe("Dauerbelege: Prüfung der Vorlage", () => {
     // Ohne Ende oder ohne Beginn gibt es kein Paar; der Lauf bleibt unberührt, ein Termin vor dem Beginn ist in Ordnung
     expect(dauerbelegProbleme({ ...vorlage, startDate: "2027-01-01", endDate: null })).toEqual([]);
     expect(dauerbelegProbleme({ ...vorlage, startDate: null, endDate: "2026-12-31" })).toEqual([]);
+    // Auch die Mindestlaufzeit endet nicht vor dem Beginn (#4050); am selben Tag und ohne Beginn geht es
+    expect(dauerbelegProbleme({ ...vorlage, startDate: "2027-05-01", minTermEnd: "2027-04-30" })).toEqual([
+      "Die Mindestlaufzeit endet vor dem Vertragsbeginn.",
+    ]);
+    expect(dauerbelegProbleme({ ...vorlage, startDate: "2027-05-01", minTermEnd: "2027-05-01" })).toEqual([]);
+    expect(dauerbelegProbleme({ ...vorlage, startDate: null, minTermEnd: "2027-04-30" })).toEqual([]);
     expect(dauerbelegProbleme({ ...vorlage, startDate: "2027-01-01", nextDate: "2026-12-01" })).toEqual([]);
   });
 
@@ -413,7 +424,7 @@ describe("Zwei Entnahmen nach Fläche mit demselben Satz (#355)", () => {
     const zweite = { ...entnahme!, key: "e", allocation: undefined };
     expect(dauerbelegProbleme({ ...vorlage, taxShown: false, amounts: [miete!, entnahme!, zweite] })).toContain("Position 1 hat mehr als einen Privatanteil");
     expect(dauerbelegProbleme({ ...vorlage, taxShown: false, amounts: [miete!, { ...miete!, key: "f" }] })).toContain(
-      "Jeder Steuersatz nur einmal je Kategorie.",
+      "Jeder Steuersatz nur einmal je Kategorie oder eigenem Konto.",
     );
   });
 });

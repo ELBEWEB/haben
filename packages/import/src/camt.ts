@@ -3,6 +3,7 @@ import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { finish, indexed, optional, optionalReference, pendingWarning, requireAmount, type Tx } from "./common.ts";
 import { gegenparteiAusFreitext } from "./camt-freitext.ts";
 import { StatementParseError } from "./errors.ts";
+import { begrenzteHinweise, kurz } from "./hinweise.ts";
 import { normalizeIban, normalizeText, parseDate, parseDotAmount, requireDate } from "./text.ts";
 import type { ParsedStatement } from "./types.ts";
 
@@ -95,6 +96,17 @@ function transactionType(node: unknown): string | undefined {
   return (family ? families[family] : undefined) ?? proprietary;
 }
 
+/**
+ * Buchungsart eines Abgangs, den die Bank als Rückgabe ausweist, mit ihrem Grund (RtrInf, etwa AM04). Die Familie des
+ * Umsatzes sagt es nicht, sie heißt bei einer Rücklastschrift ebenso „Lastschrift“.
+ */
+function rueckgabeType(node: unknown, freitext: string, type: string | undefined): string | undefined {
+  if (child(node, "RtrInf") !== undefined) return ["Rückgabe", text(node, "RtrInf", "Rsn", "Cd")].filter(Boolean).join(" ");
+  // Nur bei einer Lastschrift und am Anfang: Der Freitext mancher Banken wiederholt den Zweck, und den schreibt nicht die Bank
+  if (type !== families.IDDT) return undefined;
+  return /^(SEPA[- ]?)?(Lastschrift[- ]?r(ü|ue)ckgabe|R(ü|ue)ck(lastschrift|belastung))\b/i.exec(freitext)?.[0];
+}
+
 function familyCode(node: unknown): string | undefined {
   const domain = text(node, "BkTxCd", "Domn", "Cd");
   const family = text(node, "BkTxCd", "Domn", "Fmly", "Cd");
@@ -158,6 +170,7 @@ function transaktion(d: unknown, amount: Cents, purposeFallback: string, inBatch
   const purpose = purposeOf(d);
   // Der Text des Eintrags gilt in einer Sammelbuchung nicht für den einzelnen Posten
   const freitext = text(d, "AddtlTxInf") ?? (inBatch ? "" : additional);
+  const eigeneArt = transactionType(d) ?? type;
   const ausFreitext = child(d, "RltdPties") === undefined ? gegenparteiAusFreitext(freitext, purpose, credit) : undefined;
   return {
     bookingDate,
@@ -167,7 +180,7 @@ function transaktion(d: unknown, amount: Cents, purposeFallback: string, inBatch
     counterpartyName: ausFreitext?.name ?? normalizeText(partyName(party) ?? partyName(ultimate)),
     counterpartyIban: ausFreitext ? ausFreitext.iban : normalizeIban(text(account, "Id", "IBAN")),
     purpose: purpose !== "" ? purpose : purposeFallback,
-    type: transactionType(d) ?? type,
+    type: (credit ? undefined : rueckgabeType(d, freitext, eigeneArt)) ?? eigeneArt,
     // In Sammelbuchungen teilen sich alle Posten die Referenz des Eintrags
     bankReference: optionalReference(text(d, "Refs", "AcctSvcrRef")) ?? (inBatch ? (endToEnd ?? entryRef) : (entryRef ?? endToEnd)),
     endToEndId: endToEnd,
@@ -177,6 +190,17 @@ function transaktion(d: unknown, amount: Cents, purposeFallback: string, inBatch
       normalizeText(text(d, "RltdPties", "Cdtr", "Id", "PrvtId", "Othr", "Id") ?? text(d, "RltdPties", "Cdtr", "Pty", "Id", "PrvtId", "Othr", "Id")),
     ),
   };
+}
+
+/**
+ * Kennung des eingereichten Sammlers (NtryDtls/Btch/PmtInfId), den eine Gutschrift ohne Einzelangaben nennt: DFÜ-Abkommen,
+ * Anlage 3 V26.11, Kap. 7.1.6 und 7.4, Fall C. Fasst die Bank mehrere Sammler zusammen, reicht dem Lastschriftabgleich
+ * einer davon. Ein Abgang bekommt sie nicht: Dort hieße sie für die Rücklastschrift, dass er eine andere Lastschrift nennt.
+ */
+function sammlerKennung(entry: unknown, amount: Cents): string | undefined {
+  if (amount <= 0) return undefined;
+  const batches = all(entry, "NtryDtls").flatMap((n) => all(n, "Btch"));
+  return batches.map((b) => optionalReference(text(b, "PmtInfId"))).find((id) => id !== undefined);
 }
 
 /** Umsätze eines gebuchten Eintrags (Ntry): einer, bei einer Sammelbuchung mit eigenen Einzelbeträgen einer je Posten */
@@ -203,7 +227,8 @@ function umsaetzeAus(entry: unknown, where: string, currency: string): { txs: Tx
     const stimmt = txs.reduce((sum, tx) => sum + tx.amount, 0) === entryAmount;
     return { txs, warnings: stimmt ? [] : [`Sammelbuchung: Einzelbeträge ergeben nicht den Gesamtbetrag (${where}).`] };
   }
-  const tx = transaktion(details[0], entryAmount, additional, false, eintrag);
+  const einzeln = transaktion(details[0], entryAmount, additional, false, eintrag);
+  const tx = { ...einzeln, endToEndId: einzeln.endToEndId ?? sammlerKennung(entry, entryAmount) };
   const purposes = details.length > 1 ? details.map(purposeOf).filter((p) => p !== "") : [];
   return { txs: [purposes.length > 0 ? { ...tx, purpose: purposes.join(" ") } : tx], warnings: [] };
 }
@@ -256,7 +281,7 @@ export function parseCamt053(xml: string): ParsedStatement {
         return;
       }
       if (st !== "BOOK" && st !== "BOOKED") {
-        result.warnings.push(`Umsatz mit Status ${st} übersprungen (${where}).`);
+        result.warnings.push(`Umsatz mit Status ${kurz(st)} übersprungen (${where}).`);
         return;
       }
       const umsaetze = umsaetzeAus(entry, where, currency ?? "EUR");
@@ -268,7 +293,7 @@ export function parseCamt053(xml: string): ParsedStatement {
 
   result.currency = currency ?? txs[0]?.currency ?? "EUR";
   result.transactions = indexed(txs);
-  result.warnings.push(...pendingWarning(pending));
+  result.warnings = [...begrenzteHinweise(result.warnings), ...pendingWarning(pending)];
   if (fromDates.length > 0) result.periodFrom = fromDates.sort()[0];
   if (toDates.length > 0) result.periodTo = toDates.sort()[toDates.length - 1];
   return finish(result);

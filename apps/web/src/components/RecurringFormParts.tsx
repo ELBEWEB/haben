@@ -18,6 +18,8 @@ import {
 } from "@haben/core";
 import { formatDate } from "../lib/format.ts";
 import type { InvoiceFormat } from "../lib/invoice.ts";
+import type { ReferenzWerte } from "../lib/referenzen.ts";
+import type { LaufzeitState } from "../lib/vertragslaufzeit.ts";
 import { ContactCombobox, type ContactChoice } from "./ContactCombobox.tsx";
 import { ContactPersonField, type ContactPersonOption } from "./ContactPersonField.tsx";
 import type { MarkenprofilOption } from "./ContactWeitereAngaben.tsx";
@@ -62,7 +64,8 @@ export type FormState = {
   letterheadProfileId: string;
   /** Ansprechpartner des Kunden (#3465); leer = keiner */
   contactPersonId: string;
-};
+  laufzeit: LaufzeitState;
+} & ReferenzWerte;
 
 export type TeilProps = { v: FormState; set: (patch: Partial<FormState>) => void; error: Fehler };
 
@@ -253,7 +256,7 @@ export function RecurringPreview(props: {
   const sum = props.parsed.reduce((s, l) => s + (l.valid ? lineAmount(l.quantity, l.unitPrice) : 0), 0);
   const taxNote = treatmentNote(props.taxTreatment, props.taxNote);
   return (
-    <section className="card stack" aria-label="Vorschau">
+    <section className="card stack" aria-label="Nächste Rechnung">
       <h2>Nächste Rechnung</h2>
       <p className="small" style={{ margin: 0 }}>
         Am {formatDate(props.nextDate)}

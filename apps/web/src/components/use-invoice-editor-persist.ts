@@ -2,19 +2,19 @@ import { countsInTotal, keepLayout, TAX_TREATMENTS } from "@haben/core";
 import { deliveryAddressInput } from "./DeliveryAddressFields.tsx";
 import { useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import type { FormEvent } from "react";
+import type { FormEvent, MouseEvent } from "react";
 import { downloadFrom } from "../lib/download.ts";
 import type { FestschreibBestaetigung } from "../lib/festschreib-bestaetigung.ts";
 import { finalizeInvoiceDraft } from "../server/functions/invoice-finalize.ts";
 import { removeInvoiceDraft, saveInvoiceDraft } from "../server/functions/invoices.ts";
 import { finalizeQuoteDraft, removeQuoteDraft, saveQuoteDraft } from "../server/functions/quotes.ts";
-import type { DraftInput } from "../server/modules/rechnungen/index.ts";
+import type { DraftInput, GezeigterAbzug } from "../server/modules/rechnungen/index.ts";
 import type { InvoiceEditorFigures } from "./use-invoice-editor-figures.ts";
 
 // Speichern, Festschreiben, Entwurf als PDF, Kopieren und Löschen
 
 export function useInvoiceEditorPersist(editor: InvoiceEditorFigures) {
-  const { anhangLaeuft, dirty, id, initialId, kind, pruefe, quote, reload, run, setDirty, setNotice, shownVersion, variant } = editor;
+  const { anhangLaeuft, dirty, id, initialId, kind, pruefeEntwurf, quote, reload, run, setDirty, setNotice, shownVersion, variant } = editor;
   const navigate = useNavigate();
   const save = useServerFn(saveInvoiceDraft);
   const remove = useServerFn(removeInvoiceDraft);
@@ -23,11 +23,17 @@ export function useInvoiceEditorPersist(editor: InvoiceEditorFigures) {
 
   const draft = () => draftInput(editor);
 
-  /** `basis` nur direkt vor dem Festschreiben: Hat ein anderer Tab den Entwurf geändert, überschreibt es ihn nicht (draft-version.ts) */
-  async function persist(basis?: string): Promise<string> {
+  /**
+   * `basis` nur direkt vor dem Festschreiben: Hat ein anderer Tab den Entwurf geändert, überschreibt es ihn nicht
+   * (draft-version.ts). `gezeigt` auch vor der Entwurfs-PDF: Hat er einen gewählten Abschlag berichtigt, zieht es keinen
+   * Betrag ab, den das Formular nicht zeigt (#3861)
+   */
+  async function persist(basis?: string, gezeigt?: GezeigterAbzug[]): Promise<string> {
     // Ein Anhang, der noch hochlädt, führt den Stand nur weiter, wenn ihn dazwischen kein Speichern ändert
     await anhangLaeuft.current;
-    const result = quote ? await saveQuote({ data: { id, draft: quoteDraftInput(editor), basis } }) : await save({ data: { id, draft: draft(), basis } });
+    const result = quote
+      ? await saveQuote({ data: { id, draft: quoteDraftInput(editor), basis } })
+      : await save({ data: { id, draft: draft(), basis, gezeigt } });
     shownVersion.current = result.version;
     setDirty(false);
     return result.id;
@@ -41,7 +47,7 @@ export function useInvoiceEditorPersist(editor: InvoiceEditorFigures) {
 
   const onSave = (event: FormEvent) => {
     event.preventDefault();
-    if (!pruefe(["contact"])) return;
+    if (!pruefeEntwurf(["contact"])) return;
     void run(async () => {
       const savedId = await persist();
       if (initialId === null) {
@@ -57,10 +63,10 @@ export function useInvoiceEditorPersist(editor: InvoiceEditorFigures) {
 
   // Entwurf als PDF aus dem gespeicherten Stand: Ungespeichertes erst speichern, damit das PDF zeigt, was im Formular steht
   const onDraftPdf = () => {
-    if (!pruefe()) return;
+    if (!pruefeEntwurf()) return;
     void run(async () => {
       const saving = dirty || id === null;
-      const savedId = saving ? await persist() : id;
+      const savedId = saving ? await persist(undefined, gezeigterAbzug(editor)) : id;
       await downloadFrom(`/api/entwurf/${quote ? "angebot" : "rechnung"}/${savedId}?download`, quote ? "Angebot-Entwurf.pdf" : "Rechnung-Entwurf.pdf");
       if (initialId === null) {
         await openSaved(savedId);
@@ -74,7 +80,7 @@ export function useInvoiceEditorPersist(editor: InvoiceEditorFigures) {
   // Kopieren aus dem gespeicherten Stand wie beim PDF: Ungespeichertes erst speichern, damit die Kopie zeigt, was im Formular steht
   // Nur ein gespeicherter Entwurf; ob die Art sich kopieren lässt, entscheidet useInvoiceCopy
   const copySource = initialId ? { id: initialId, kind, variant } : null;
-  const prepareCopy = { pruefe, speichern: async () => (dirty ? persist() : initialId) };
+  const prepareCopy = { pruefe: () => pruefeEntwurf(), speichern: async () => (dirty ? persist() : initialId) };
 
   const deleteNow = () => {
     void run(async () => {
@@ -86,14 +92,21 @@ export function useInvoiceEditorPersist(editor: InvoiceEditorFigures) {
   return { deleteNow, draft, finalizeNow, finalizeSaved, onDraftPdf, onFinalize, onSave, copySource, prepareCopy };
 }
 
+const gezeigterAbzug = (editor: InvoiceEditorFigures): GezeigterAbzug[] => editor.deducted.flatMap((a) => a.rates);
+
 /**
- * Festschreiben, bei Rechnungen mit den Rückfragen zur Kleinunternehmergrenze und zu 0 % auf „Regulär“. Festgeschrieben wird nur der Stand, den das
+ * Festschreiben, bei Rechnungen mit den Rückfragen zur Kleinunternehmergrenze, zu 0 % auf „Regulär“ und zur EU-Schwelle. Festgeschrieben wird nur der Stand, den das
  * Formular zeigt; hat ihn inzwischen ein anderer Tab geändert, lehnt der Server ab (draft-version.ts)
  */
-function useInvoiceEditorFinalize(editor: InvoiceEditorFigures, persist: (basis?: string) => Promise<string>, openSaved: (savedId: string) => Promise<void>) {
+function useInvoiceEditorFinalize(
+  editor: InvoiceEditorFigures,
+  persist: (basis?: string, gezeigt?: GezeigterAbzug[]) => Promise<string>,
+  openSaved: (savedId: string) => Promise<void>,
+) {
   const {
     anhangLaeuft,
     dirty,
+    festschreibenRef,
     id,
     initialId,
     pruefe,
@@ -101,6 +114,7 @@ function useInvoiceEditorFinalize(editor: InvoiceEditorFigures, persist: (basis?
     reload,
     run,
     setConfirming,
+    setEuSchwellenfrage,
     setNeuerEntwurf,
     setNotice,
     setNullsatzfrage,
@@ -110,7 +124,8 @@ function useInvoiceEditorFinalize(editor: InvoiceEditorFigures, persist: (basis?
   const finalize = useServerFn(finalizeInvoiceDraft);
   const finalizeQuote = useServerFn(finalizeQuoteDraft);
 
-  const onFinalize = () => {
+  const onFinalize = (event: MouseEvent<HTMLButtonElement>) => {
+    festschreibenRef.current = event.currentTarget;
     if (pruefe()) setConfirming(true);
   };
 
@@ -122,7 +137,7 @@ function useInvoiceEditorFinalize(editor: InvoiceEditorFigures, persist: (basis?
         return;
       }
       const basis = id === null ? undefined : (shownVersion.current ?? undefined);
-      const savedId = dirty || id === null || basis === undefined ? await persist(basis) : id;
+      const savedId = dirty || id === null || basis === undefined ? await persist(basis, gezeigterAbzug(editor)) : id;
       // Der Stand des bestätigten Dialogs, auch für die Rückfrage zur Umsatzgrenze; ein Anhang danach ändert ihn nicht mehr
       const version = shownVersion.current!;
       if (quote) {
@@ -138,14 +153,20 @@ function useInvoiceEditorFinalize(editor: InvoiceEditorFigures, persist: (basis?
     });
   };
 
+  /** `bestaetigt` sammelt alle Antworten: Fehlte eine frühere, käme ihre Rückfrage nach der nächsten wieder */
   async function finalizeSaved(savedId: string, version: string, bestaetigt?: FestschreibBestaetigung) {
     const result = await finalize({ data: { id: savedId, version, bestaetigt } });
     if (result.status === "umsatzgrenze") {
-      setUmsatzwarnung({ ...result, version });
+      setUmsatzwarnung({ ...result, version, bestaetigt: bestaetigt ?? {} });
       return;
     }
     if (result.status === "nullsatz") {
-      setNullsatzfrage({ id: result.id, netto: result.netto, version });
+      setNullsatzfrage({ id: result.id, netto: result.netto, version, bestaetigt: bestaetigt ?? {} });
+      return;
+    }
+    if (result.status === "euSchwelle") {
+      const { jahr, vorjahr, laufend, rechnung } = result;
+      setEuSchwellenfrage({ id: result.id, jahr, stand: { vorjahr, laufend, rechnung }, version, bestaetigt: bestaetigt ?? {} });
       return;
     }
     if (initialId === null) await openSaved(result.id);
@@ -217,13 +238,16 @@ export function draftInput(editor: InvoiceEditorFigures): DraftInput {
     paidVia: alreadyPaid ? paidVia : null,
     paidOn: alreadyPaid ? paidOn || null : null,
     // Unvollständige Positionen fallen weg, ihre Überschrift und Zwischensumme gehen an die Nachbarn (#2084)
-    lines: keepLayout(parsed, (l) => l.valid).map(({ valid: _valid, discountError: _error, kind: _kind, ...line }) => line),
+    // Bilder der Artikel gibt es nur im Angebot (#3342)
+    lines: keepLayout(parsed, (l) => l.valid).map(
+      ({ valid: _valid, discountError: _error, kind: _kind, imageSha256: _bild, hideImage: _ohneBild, ...line }) => line,
+    ),
   };
 }
 
 /** Entwurf eines Angebots: der Rechnungsentwurf ohne Zahlungsangaben, mit Gültigkeit und Zahlungsplan */
 export function quoteDraftInput(editor: InvoiceEditorFigures) {
-  const { parsed, plan, planInConfirmation, validUntil } = editor;
+  const { parsed, plan, planInConfirmation, validUntil, laufzeit } = editor;
   const {
     paymentTermDays: _term,
     skonto: _skonto,
@@ -241,12 +265,14 @@ export function quoteDraftInput(editor: InvoiceEditorFigures) {
     defaultKost2Id: _kost2,
     ...common
   } = draftInput(editor);
-  const quoteLines = keepLayout(parsed, (l) => l.valid).map(({ valid: _valid, discountError: _error, kost1Id: _kost1, kost2Id: _kost2, ...line }) => line);
+  const quoteLines = keepLayout(parsed, (l) => l.valid).map(
+    ({ valid: _valid, discountError: _error, kost1Id: _kost1, kost2Id: _kost2, ownAccountId: _konto, ...line }) => line,
+  );
   // Aus jeder Zeile des Plans entsteht eine Abschlagsrechnung; eine Anzahlung mit deutscher Umsatzsteuer gibt es in
   // Fremdwährung nicht (#516). Ohne deutsche Steuer bleibt der Plan.
   const germanVat =
     TAX_TREATMENTS[common.taxTreatment ?? "regulaer"].vatPayable &&
-    parsed.some((line) => line.valid && countsInTotal({ kind: line.kind ?? null }) && line.taxRate > 0);
+    parsed.some((line) => line.valid && countsInTotal({ kind: line.kind ?? null, recurring: line.recurring }) && line.taxRate > 0);
   const rows = common.currency === "EUR" || !germanVat ? plan.rows : [];
-  return { ...common, lines: quoteLines, validUntil, paymentPlan: rows, paymentPlanInConfirmation: rows.length > 0 && planInConfirmation };
+  return { ...common, ...laufzeit, lines: quoteLines, validUntil, paymentPlan: rows, paymentPlanInConfirmation: rows.length > 0 && planInConfirmation };
 }

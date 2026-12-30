@@ -1,4 +1,4 @@
-import { DUNNING_TEXTS } from "@haben/core";
+import { DUNNING_TEXTS, dunningTexts } from "@haben/core";
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
@@ -15,6 +15,7 @@ describe.skipIf(!testDatabaseUrl)("Texte je Markenprofil (Postgres, #245)", () =
   let invoices: typeof import("./index.ts");
   let quotes: typeof import("./quotes.ts");
   let dunning: typeof import("./dunning.ts");
+  let texte: typeof import("./mahnung-texte.ts");
   let docs: typeof import("./order-documents.ts");
   let platzhalter: typeof import("./beleg-markenprofil.ts");
   let stammdaten: typeof import("../stammdaten/index.ts");
@@ -28,6 +29,7 @@ describe.skipIf(!testDatabaseUrl)("Texte je Markenprofil (Postgres, #245)", () =
     invoices = await import("./index.ts");
     quotes = await import("./quotes.ts");
     dunning = await import("./dunning.ts");
+    texte = await import("./mahnung-texte.ts");
     docs = await import("./order-documents.ts");
     platzhalter = await import("./beleg-markenprofil.ts");
     stammdaten = await import("../stammdaten/index.ts");
@@ -120,7 +122,12 @@ describe.skipIf(!testDatabaseUrl)("Texte je Markenprofil (Postgres, #245)", () =
     });
     const final = await invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
     expect((await dunning.dunningDraft(final.id, "2026-10-15"))?.texts[1]).toEqual({ intro: "Erinnerung vom Studio", closing: DUNNING_TEXTS[1].closing });
-    expect((await dunning.mahnTexte(null))[1]).toEqual({ intro: DUNNING_TEXTS[1].intro, closing: DUNNING_TEXTS[1].closing });
+    expect((await texte.mahnTexte(null))[1]).toEqual({ intro: DUNNING_TEXTS[1].intro, closing: DUNNING_TEXTS[1].closing });
+    // Erhaltene Gutschrift (#3744): Der Text der Marke bleibt, die Vorgaben daneben nennen die Gutschrift
+    expect((await texte.mahnTexte(studio, "gutschrift"))[1].intro).toBe("Erinnerung vom Studio");
+    const ohneMarke = await texte.mahnTexte(null, "gutschrift");
+    expect(ohneMarke).toEqual(dunningTexts("gutschrift"));
+    expect(ohneMarke[1].intro).toContain("Gutschrift");
   });
 
   it("Auftragsbestätigung zum Angebot der Marke: ihr Standardtext", async () => {

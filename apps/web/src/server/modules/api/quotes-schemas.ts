@@ -1,12 +1,25 @@
-import { inCents, QUOTE_LINE_KINDS, QUOTE_VALID_DAYS, type QuoteListStatus } from "@haben/core";
+import { inCents, inMillis, KUNDENART_KEYS, QUOTE_LINE_KINDS, QUOTE_VALID_DAYS, type QuoteListStatus } from "@haben/core";
 import { z } from "zod";
-import { externalReferenceSchema, quoteDraftSchema } from "../rechnungen/index.ts";
-import { CENTS, invoiceSchema, isoDate, lineInputSchema, optional, page, pageQuery, requestSchemas, responseSchemas, timestamp } from "./schemas.ts";
+import { arbeitsanteilIssues, externalReferenceSchema, quoteDraftSchema } from "../rechnungen/index.ts";
+import { referenzAusgabe, referenzEingabe } from "./referenzen-schemas.ts";
+import {
+  CENTS,
+  invoiceSchema,
+  isoDate,
+  lineInputSchema,
+  lineSchema,
+  optional,
+  page,
+  pageQuery,
+  requestSchemas,
+  responseSchemas,
+  timestamp,
+} from "./schemas.ts";
 
 /*
  * Schemas der REST-API für Angebote (#297): lesen, Entwürfe anlegen und ändern. Positionen, Steuerangaben und Referenzen
  * beschreibt sie wie bei der Rechnung. Rabatte und Zahlungsplan setzt nur die Oberfläche; sie stecken in net und gross,
- * einzeln weist die API sie nicht aus.
+ * einzeln weist die API sie nicht aus. Auch Artikelbilder (#3342) setzt nur die Oberfläche.
  */
 
 const invoiceFields = invoiceSchema.shape;
@@ -14,10 +27,16 @@ const quoteFields = quoteDraftSchema.shape;
 
 // ── Eingaben ──────────────────────────────────────────────────────────────────
 
+// Pflichtfelder des Artikels verlangt erst die Rechnung (#1142)
 const quoteLineInputSchema = lineInputSchema
+  .omit({ customFields: true })
   .extend({
+    itemNumber: lineInputSchema.shape.itemNumber.describe("Artikelnummer des Verkäufers (BT-155); leer = keine"),
     kind: quoteFields.lines.element.shape.kind.describe(
       "optional = optionale Position, alternative = Alternative zur Hauptposition direkt darüber; beide zählen nicht zur Summe. Fehlt = normale Position",
+    ),
+    recurring: quoteFields.lines.element.shape.recurring.describe(
+      "true = laufende Position: zählt nicht zu net und gross, wird zur wiederkehrenden Rechnung; verlangt recurrence und Euro",
     ),
   })
   .strict()
@@ -30,6 +49,9 @@ const quoteLineInputSchema = lineInputSchema
  * nicht, und ein Client, der sie mitschickt, setzte den Entwurf zurück.
  */
 const quoteDraftApiFields = {
+  recurrence: quoteFields.recurrence.removeDefault().describe("Intervall aller laufenden Positionen nach ISO 8601, etwa P1M; null ohne"),
+  minTermMonths: quoteFields.minTermMonths.removeDefault().describe("Mindestlaufzeit der laufenden Leistung in Monaten; null ohne"),
+  noticePeriod: quoteFields.noticePeriod.removeDefault().describe("Kündigungsfrist der laufenden Leistung, etwa P1M oder P6W; null ohne"),
   contactId: quoteFields.contactId.describe("Kontakt aus /kontakte mit der Rolle Kunde; null = noch ohne Kunde"),
   issueDate: quoteFields.issueDate.describe("Angebotsdatum JJJJ-MM-TT, Vorgabe heute"),
   validUntil: quoteFields.validUntil.describe(`Gültig bis einschließlich, JJJJ-MM-TT; Vorgabe ${QUOTE_VALID_DAYS} Tage nach dem Angebotsdatum`),
@@ -37,15 +59,8 @@ const quoteDraftApiFields = {
   serviceTo: quoteFields.serviceTo,
   intro: quoteFields.intro.removeDefault().describe("Kopftext über den Positionen, Vorgabe: Standard-Kopftext für Angebote aus den Textbausteinen"),
   note: quoteFields.note.describe("Fußtext unter den Summen, Vorgabe: Standard-Fußtext für Angebote aus den Textbausteinen"),
-  buyerOrderReference: quoteFields.buyerOrderReference
-    .removeDefault()
-    .describe("Bestellnummer des Kunden, geht in die Rechnung aus dem Angebot über; leer = keine"),
-  sellerOrderReference: quoteFields.sellerOrderReference
-    .removeDefault()
-    .describe("Eigene Auftragsnummer, geht in die Rechnung aus dem Angebot über; leer = keine"),
-  despatchAdviceReference: quoteFields.despatchAdviceReference
-    .removeDefault()
-    .describe("Lieferscheinnummer, geht in die Rechnung aus dem Angebot über; leer = keine"),
+  // Gehen in die Rechnung aus dem Angebot über
+  ...referenzEingabe,
   deliveryAddress: quoteFields.deliveryAddress
     .removeDefault()
     .describe(
@@ -62,7 +77,7 @@ const quoteDraftApiFields = {
     .describe(
       "Währung des Angebots als ISO-4217-Code, z. B. CHF, Vorgabe EUR; Beträge und Zahlungsplan in dieser Währung. Das Angebot trägt keinen Kurs, die Rechnung daraus nimmt den USt-Umrechnungskurs des Leistungsmonats. In Fremdwährung nimmt es einen Zahlungsplan nur ohne deutsche Umsatzsteuer an",
     ),
-  lines: z.array(quoteLineInputSchema).min(1, "Mindestens eine Position").max(200),
+  lines: z.array(quoteLineInputSchema).min(1, "Mindestens eine Position").max(200).superRefine(arbeitsanteilIssues),
 };
 
 export const quoteDraftCreateSchema = z
@@ -106,8 +121,8 @@ const quoteSummaryShape = {
   customer: z.string().describe("Name des Kunden"),
   issueDate: isoDate,
   validUntil: isoDate.describe("Gültig bis einschließlich"),
-  net: inCents(z.number().int()).describe(`Ohne optionale und alternative Positionen; ${CENTS}`),
-  gross: inCents(z.number().int()).describe(`Ohne optionale und alternative Positionen; ${CENTS}`),
+  net: inCents(z.number().int()).describe(`Ohne optionale, alternative und laufende Positionen; ${CENTS}`),
+  gross: inCents(z.number().int()).describe(`Ohne optionale, alternative und laufende Positionen; ${CENTS}`),
   currency: z.string().describe("Währung des Angebots als ISO-4217-Code; net und gross stehen in dieser Währung"),
   decision: z.enum(["angenommen", "abgelehnt"]).nullable().describe("Antwort des Kunden, in Haben eingetragen; null = noch keine"),
   invoiceId: z
@@ -121,8 +136,12 @@ const quoteSummaryShape = {
 export const quoteSummarySchema = z.object(quoteSummaryShape).register(responseSchemas, { id: "QuoteSummary" });
 export const quoteListSchema = page(quoteSummarySchema).register(responseSchemas, { id: "QuoteList" });
 
-const quoteLineSchema = invoiceFields.lines.element.extend({
+const quoteLineSchema = lineSchema.extend({
   kind: z.enum(QUOTE_LINE_KINDS).nullable().describe("optional oder alternative zur Hauptposition davor: zählt nicht zur Summe; null = normale Position"),
+  recurring: z.boolean().describe("Laufende Position: zählt nicht zu net und gross, sondern je recurrence"),
+});
+const answeredLineSchema = quoteLineSchema.extend({
+  confirmed: inMillis(z.number().int()).describe("Menge in Tausendsteln, die Auftragsbestätigungen zum Angebot schon bestätigen; kann über quantity liegen"),
 });
 
 export const quoteSchema = z
@@ -130,22 +149,27 @@ export const quoteSchema = z
     ...quoteSummaryShape,
     externalSource: z.string().nullable().describe("Quellsystem der externen Referenz"),
     externalId: z.string().nullable().describe("Vorgangs-ID im Quellsystem"),
+    kundenart: z
+      .enum(KUNDENART_KEYS)
+      .nullable()
+      .describe("Kundenart des Kontakts beim Festschreiben (#781); null im Entwurf und bei Angeboten, die vorher festgeschrieben sind"),
     serviceFrom: isoDate.nullable(),
     serviceTo: isoDate.nullable(),
     intro: z.string().describe("Kopftext über den Positionen"),
     note: z.string(),
-    buyerOrderReference: invoiceFields.buyerOrderReference,
-    sellerOrderReference: invoiceFields.sellerOrderReference,
-    despatchAdviceReference: invoiceFields.despatchAdviceReference,
+    ...referenzAusgabe,
     deliveryAddress: invoiceFields.deliveryAddress,
     language: invoiceFields.language,
     taxTreatment: invoiceFields.taxTreatment,
     exemptionReason: invoiceFields.exemptionReason,
     taxDetails: invoiceFields.taxDetails,
     priceMode: invoiceFields.priceMode,
+    recurrence: z.string().nullable().describe("Intervall der laufenden Positionen, etwa P1M; null ohne"),
+    minTermMonths: z.number().int().nullable(),
+    noticePeriod: z.string().nullable(),
     tax: inCents(z.number().int()).describe(CENTS),
     decidedAt: timestamp.nullable().describe("Zeitpunkt, zu dem die Antwort des Kunden eingetragen wurde"),
-    lines: z.array(quoteLineSchema),
+    lines: z.array(answeredLineSchema),
     choices: z
       .array(z.number().int())
       .describe("Vom Kunden gewählte optionale und alternative Positionen (position); Rechnung und Abschläge übernehmen nur diese"),

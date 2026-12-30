@@ -3,8 +3,10 @@ import type {
   PaymentPlanRow,
   PlanTemplate,
   FinalizedCircleRef,
+  InvoiceDocumentType,
   Bundesland,
   KleinunternehmerStand,
+  Kundenart,
   PriceMode,
   Section4Provision,
   SkontoStufe,
@@ -16,8 +18,11 @@ import type {
 import type { ReactNode, RefObject } from "react";
 import type { useAction } from "../lib/use-action.ts";
 import type { EditorLine } from "../lib/editor-lines.ts";
+import type { ProfilKostenstellen } from "../lib/marken-kostenstellen.ts";
+import type { OwnAccountChoice } from "./EigenesKontoWahl.tsx";
 import type { KostenstellenWahlwert } from "./KostenstelleWahl.tsx";
 import type { KIND_TITLE } from "../lib/invoice.ts";
+import type { KontaktReferenzQuelle } from "../lib/referenzen.ts";
 import type { OwnTaxNumbers } from "./InvoiceEditorHinweise.tsx";
 import type { DraftInput } from "../server/modules/rechnungen/index.ts";
 import type { Lieferanschrift, MandateOption } from "../server/modules/stammdaten/index.ts";
@@ -29,7 +34,7 @@ import type { TextBlockOption } from "./TextBlockField.tsx";
 
 // Typen des Editors für Rechnung und Angebot (InvoiceEditor.tsx)
 
-export interface ContactOption {
+export interface ContactOption extends KontaktReferenzQuelle {
   id: string;
   name: string;
   ort: string;
@@ -41,6 +46,8 @@ export interface ContactOption {
   defaultFormat: DraftInput["format"] | null;
   leitwegId: string;
   language: "de" | "en";
+  /** Kundenart (#781), im Angebot unter „Kunde“ */
+  kundenart: Kundenart;
   /** Anrede für {anrede} ohne gewählten Ansprechpartner (#3847); fehlt oder leer = „Guten Tag“ */
   anrede?: string;
   /** Eigenes Zahlungsziel des Kunden (#2585); fehlt oder null = Vorgabe aus den Firmendaten */
@@ -95,8 +102,14 @@ export interface QuoteOption {
 export type EditorInitial = Omit<DraftInput, "lines"> & {
   lines: EditorLine[];
   validUntil?: string;
+  /** Laufende Positionen (#4218) */
+  recurrence?: string | null;
+  minTermMonths?: number | null;
+  noticePeriod?: string | null;
   paymentPlan?: PaymentPlanRow[];
   paymentPlanInConfirmation?: boolean;
+  /** Kunde des gespeicherten Entwurfs mit seinen Vorgaben (#688): Archiviert fehlt er in der Auswahl */
+  gespeicherterKunde?: ({ id: string } & KontaktReferenzQuelle) | null;
 };
 
 /**
@@ -108,18 +121,20 @@ export type EntwurfsStand = { version: RefObject<string | null>; anhang: RefObje
 
 /**
  * Für „Lieferschein anhängen“ im Entwurf einer Rechnung: der gewählte Kunde, ob er schon gespeichert ist (der Server prüft
- * gegen den gespeicherten) und das Feld Lieferscheinnummer (BT-16)
+ * gegen den gespeicherten) und die Referenznummer „Lieferschein“ (BT-16)
  */
 export type LieferscheinBezug = { contactId: string; kundeGespeichert: boolean; nummerVorschlagen: (nummer: string) => void };
 
-/** Markenprofil für Auswahl, Gestaltung und Logo im Editor (#245) */
-export interface EditorMarkenprofil {
+/** Markenprofil für Auswahl, Gestaltung, Logo und Kostenstellen neuer Positionen im Editor (#245) */
+export interface EditorMarkenprofil extends ProfilKostenstellen {
   id: string;
   name: string;
   isDefault: boolean;
   design: LetterheadDesign;
   /** SHA-256 des Logos; null = keins */
   logo: string | null;
+  /** SHA-256 des Briefpapiers; null = keins */
+  background: string | null;
   /** Zahlungskonto des Profils; null = das aus den Firmendaten */
   bankverbindungId: string | null;
 }
@@ -128,7 +143,7 @@ export interface EditorMarkenprofil {
 type EditorKontext = {
   contacts: ContactOption[];
   /** Gestaltung aus dem Profil und das Logo; die Firmendaten fürs Blatt liest der Server */
-  company: { logo?: string | null; design?: LetterheadDesign } & Partial<OwnTaxNumbers>;
+  company: { logo?: string | null; background?: string | null; design?: LetterheadDesign } & Partial<OwnTaxNumbers>;
   sellerIssues: string[];
   /** GmbH und UG: fehlende Pflichtangaben für Geschäftsbriefe (§ 35a GmbHG); nur ein Hinweis, keine Sperre */
   letterIssues: string[];
@@ -138,6 +153,8 @@ type EditorKontext = {
   numberFormat: string;
   /** Zähler läuft über den Jahreswechsel weiter (#328) */
   numberRunning: boolean;
+  /** Rechnungszähler beginnt je Monat neu (#3632) */
+  numberMonthly: boolean;
   /** Zähler kreist je Kunde (#1426): die Vorschau folgt dem Kreis des gewählten Kontakts */
   numberPerCustomer: boolean;
   /** Zuletzt festgeschriebene Rechnung je Kreis (#713), Schlüssel wie bei numberCounters */
@@ -150,6 +167,8 @@ type EditorKontext = {
   /** Artikelkatalog zum Einfügen von Positionen */
   articles: ArticleOption[];
   kostenstellen?: readonly KostenstellenWahlwert[];
+  /** Eigene Konten der Firma für die Erlöskonten der Positionen (#1281) */
+  erloeskonten?: readonly OwnAccountChoice[];
   /** Kopf- und Fußtexte zum Einfügen, mit Belegart und Markenprofil, für die sie Standard sind (#245, lib/standard-texte.ts) */
   textBlocks: (TextBlockOption & { standardFuer: string | null; letterheadProfileId: string | null })[];
   /** Eigene Einheiten (#748) neben den festen */
@@ -184,11 +203,25 @@ type GespeicherterEntwurf = {
   /** Stand des geladenen Entwurfs (draft-version.ts); festgeschrieben wird nur er oder der zuletzt hier gespeicherte */
   version: string | null;
   issues: string[];
-  corrects?: { number: string | null; issueDate: string; finalInvoiceGross?: number | null; buyer?: { kundennummer?: string } | null } | null;
+  /** Name des KI-Assistenten, der den Entwurf angelegt hat (#3885) */
+  assistant?: string | null;
+  /** Schlussrechnung: Eine abgezogene Abschlagsrechnung ist seit dem Speichern berichtigt, storniert oder anderswo abgezogen (#3861) */
+  abzugVeraltet?: boolean;
+  corrects?: {
+    number: string | null;
+    issueDate: string;
+    documentType?: InvoiceDocumentType | null;
+    finalInvoiceGross?: number | null;
+    buyer?: { kundennummer?: string } | null;
+  } | null;
   /** Die frühere Rechnung, deren Leistung dieser Ersatz mit demselben Bezug abrechnet. */
-  replaces?: { id: string; number: string | null; leistungstag?: string } | null;
+  replaces?: { id: string; number: string | null; documentType: InvoiceDocumentType | null; leistungstag?: string } | null;
   /** Entwurf einer Korrektur: Gesamtstand je Satz von Rechnung und festgeschriebenen Korrekturen (#2079) */
   correctionBasis?: TaxBreakdown[] | null;
+  /** Entwurf zur Auftragsbestätigung: je Position bestätigt und auf den übrigen Rechnungen und Entwürfen berechnet (#3845) */
+  confirmationFrame?: { position: number; unit: string; confirmed: number; others: number }[];
+  /** Lieferscheine, die die Positionen abrechnen (#3546) */
+  deliveryNoteRefs?: { id: string; number: string; deliveryDate: string }[];
 };
 
 export type InvoiceEditorProps = {

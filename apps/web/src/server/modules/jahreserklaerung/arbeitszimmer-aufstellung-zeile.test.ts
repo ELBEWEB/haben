@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { altbestandSchreiben, leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
 
 /** Das erzeugte Blatt als Text, damit die Hinweise nicht nur im Datensatz stehen */
 function pdfText(pdf: Uint8Array): string {
@@ -57,10 +57,17 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
     await leeren(
       sql,
     )`truncate document_settlements, document_cancellations, vat_returns, allocations, bank_transactions, bank_imports, bank_accounts, cash_entries,
-      journal_lines, journal_entries, document_splits, document_amounts, documents, recurring_documents, pauschalen, year_closings, company cascade`;
+      journal_lines, journal_entries, document_splits, document_amounts, documents, recurring_documents, pauschalen, year_closings, kleinunternehmer_changes,
+      company cascade`;
     await sql`insert into company (id, name, strasse, plz, ort, email, steuernummer, bundesland, versteuerung, kontenrahmen, kleinunternehmer, rechtsform)
       values (1, 'Testfirma', 'Musterstraße 1', '93047', 'Regensburg', 'rechnung@example.com', '198/113/10010', 'BY', 'ist', 'SKR03', false, 'einzelunternehmen')`;
   });
+
+  /** Kleinunternehmer von Anfang an: ohne den Wechsel, den das Update festhält, sonst behielten Belege aus dem Jahr davor ihre Vorsteuer */
+  async function immerKleinunternehmer(): Promise<void> {
+    await sql`update company set kleinunternehmer = true where id = 1`;
+    await leeren(sql)`truncate kleinunternehmer_changes`;
+  }
 
   const alleZeilen = (a: import("@haben/core").ArbeitszimmerAufstellung) => [
     ...a.halbjahre.flatMap((h) => h.monate.flatMap((m) => m.zeilen)),
@@ -145,6 +152,13 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
     await documents.bookDocument(actor, id);
     return id;
   }
+
+  /** Für `vorBuchen`: Beleg aus der Zeit vor den Positionen (#1975), Kategorie und Privatanteil in Prozent am Beleg, keine Positionen */
+  const altbestand = (privateShare: number) => (docId: string) =>
+    altbestandSchreiben(sql, async (tx) => {
+      await tx`delete from document_splits where document_id = ${docId}`;
+      await tx`update documents set category = 'arbeitszimmer', private_share = ${privateShare} where id = ${docId}`;
+    });
 
   /**
    * Ein Terminbeleg aus einem Dauerbeleg: Vorlage mit Name und optional Vertragsnummer, der Lauf legt den Beleg an und er
@@ -233,7 +247,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
 
   it("behält Netto, Steuer und Privatanteil ohne Vorsteuerabzug (keineVSt)", async () => {
     // Kleinunternehmer: gebucht wird je Satz `Netto + Steuer` unter keineVSt, der Steuerschlüssel nennt keinen Satz
-    await sql`update company set kleinunternehmer = true where id = 1`;
+    await immerKleinunternehmer();
     // Ein Beleg zu 19 % und 7 %: 300,00 und 100,00 betrieblich, dazu 300,00 und 100,00 privat
     await beleg("2025-02-10", [betrieblich(1900, 30_000, null), entnahme(1900, 30_000, 1), betrieblich(700, 10_000, null), entnahme(700, 10_000, 3)]);
 
@@ -257,7 +271,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
   it("lässt die Zeile leer und weist darauf hin, wenn zwei Positionen denselben Betrag tragen", async () => {
     // Kleinunternehmer: 19 % 84,03 + 15,97 und 7 % 93,46 + 6,54 ergeben beide 100,00 € brutto — aus dem Betrag allein ist
     // keine der beiden Positionen zu belegen (#3000)
-    await sql`update company set kleinunternehmer = true where id = 1`;
+    await immerKleinunternehmer();
     await beleg("2025-02-10", [betrieblich(1900, 8_403, null), entnahme(1900, 8_403, 1), betrieblich(700, 9_346, null), entnahme(700, 9_346, 3)]);
 
     const a = (await aufstellung.arbeitszimmerAufstellungJahr(2025))!;
@@ -283,7 +297,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
   });
 
   it("setzt den Hinweis auf das Blatt, wenn die Zuordnung offen bleibt", async () => {
-    await sql`update company set kleinunternehmer = true where id = 1`;
+    await immerKleinunternehmer();
     await beleg("2025-02-10", [betrieblich(1900, 8_403, null), entnahme(1900, 8_403, 1), betrieblich(700, 9_346, null), entnahme(700, 9_346, 3)]);
 
     const datei = (await aufstellung.arbeitszimmerAufstellungDatei(2025, "2025-12-31"))!;
@@ -295,7 +309,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
   });
 
   it("hält die offene Zeile mit ihren Spaltenwerten und dem Hinweis im Blatt fest", async () => {
-    await sql`update company set kleinunternehmer = true where id = 1`;
+    await immerKleinunternehmer();
     await beleg("2025-02-10", [betrieblich(1900, 8_403, null), entnahme(1900, 8_403, 1), betrieblich(700, 9_346, null), entnahme(700, 9_346, 3)]);
 
     const datei = (await aufstellung.arbeitszimmerAufstellungDatei(2025, "2025-12-31"))!;
@@ -310,7 +324,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
 
   it("lässt die 0-%-Zeile nicht die Zahlen der 19-%-Position tragen", async () => {
     // 19 % netto 100,00 und 0 % netto 119,90: beide brutto 119,00 €, beide unter keineVSt — der alltägliche Fall
-    await sql`update company set kleinunternehmer = true where id = 1`;
+    await immerKleinunternehmer();
     await beleg("2025-02-10", [betrieblich(1900, 10_000, null), entnahme(1900, 10_000, 1), betrieblich(0, 11_900, null), entnahme(0, 11_900, 3)]);
 
     const a = (await aufstellung.arbeitszimmerAufstellungJahr(2025))!;
@@ -328,7 +342,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
   it("ordnet eine Zeile nach ihrem genauen Betrag, wenn zwei Gruppen einen Cent auseinanderliegen", async () => {
     // 19 % netto 100,00 (119,00 brutto) und 7 % netto 111,21 (778 Steuer, 118,99 brutto): Der Cent Spielraum fasst beide,
     // genau trifft nur eine (#3000)
-    await sql`update company set kleinunternehmer = true where id = 1`;
+    await immerKleinunternehmer();
     await beleg("2025-02-10", [betrieblich(1900, 10_000, null), entnahme(1900, 10_000, 1), betrieblich(700, 11_121, null), entnahme(700, 11_121, 3)]);
 
     const a = (await aufstellung.arbeitszimmerAufstellungJahr(2025))!;
@@ -368,6 +382,16 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
     expect(hinweis[0]).toContain("§ 15 Abs. 4 UStG");
     expect(hinweis[0]).toContain("Betr. brutto stehen in diesen Zeilen mit 0,00 €");
     expect(hinweis[0]).not.toContain("steht nicht fest");
+  });
+
+  it("nennt in den Zeilen-Hinweisen neben der Jahrespauschale E6005102 (#2944)", async () => {
+    const pauschalen = await import("../buchhaltung/pauschalen.ts");
+    await pauschalen.createPauschale("test", { art: "arbeitszimmer", jahr: 2025, monate: [1, 2, 3] }, "2026-10-02");
+    await beleg("2025-02-10", [betrieblich(1900, 10_000, null)], 5_000);
+    const a = (await aufstellung.arbeitszimmerAufstellungJahr(2025))!;
+    expect(a.euerAufwendungen).toBe(10_950);
+    const [hinweis] = a.hinweise.filter((h) => h.includes("keiner Position des Belegs"));
+    expect(hinweis).toContain("der gebuchte Betrag steht nur in der Zeile E6005102.");
   });
 
   it("setzt im Zeilen-Hinweis den Tausenderpunkt", async () => {
@@ -419,7 +443,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
   it("nimmt die Vorsteuer aus den gebuchten Zeilen, nicht aus einem Firmenflag", async () => {
     // (a) Beleg mit VSt19 buchen, danach Kleinunternehmer-Flag setzen: die gebuchte Vorsteuer bleibt
     await beleg("2025-02-10", [betrieblich(1900, 10_000, null)]);
-    await sql`update company set kleinunternehmer = true where id = 1`;
+    await immerKleinunternehmer();
     const a = (await aufstellung.arbeitszimmerAufstellungJahr(2025))!;
     expect(a.zusammenfassung.vorsteuerAbziehbar).toBe(1_900);
   });
@@ -452,7 +476,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
   });
 
   it("druckt bei Kleinunternehmer ohne Vorsteuerabzug den Bruttobetrag als E6003101-Zeile und trifft damit die Anlage EÜR (#3624)", async () => {
-    await sql`update company set kleinunternehmer = true where id = 1`;
+    await immerKleinunternehmer();
     // 19 % 300,00 + 300,00 privat und 7 % 100,00 + 100,00 privat: ohne Vorsteuerabzug bucht das Journal je Satz brutto
     await beleg("2025-02-10", [betrieblich(1900, 30_000, null), entnahme(1900, 30_000, 1), betrieblich(700, 10_000, null), entnahme(700, 10_000, 3)]);
 
@@ -673,7 +697,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
   });
 
   it("nennt in den Hinweisen die Datei statt „ohne Belegnummer“, wenn die Rechnungsnummer fehlt", async () => {
-    await sql`update company set kleinunternehmer = true where id = 1`;
+    await immerKleinunternehmer();
     await beleg(
       "2025-02-10",
       [betrieblich(1900, 8_403, null, ""), entnahme(1900, 8_403, 1), betrieblich(700, 9_346, null, ""), entnahme(700, 9_346, 3)],
@@ -718,10 +742,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
   it("liest einen Altbestand-Beleg ohne Positionen aus Kategorie und Beträgen", async () => {
     // Beleg aus der Zeit vor #1975: Kategorie und Privatanteil stehen am Beleg, Positionen gibt es nicht. Das Journal
     // bucht ihn korrekt; die Aufstellung nimmt Satz, Netto, Steuer und Entnahme aus denselben Werten.
-    const id = await beleg("2025-02-10", [betrieblich(1900, 10_000, null, "Miete AZ")], null, {}, async (docId) => {
-      await sql`delete from document_splits where document_id = ${docId}`;
-      await sql`update documents set category = 'arbeitszimmer', own_account_id = null, private_share = 0 where id = ${docId}`;
-    });
+    const id = await beleg("2025-02-10", [betrieblich(1900, 10_000, null, "Miete AZ")], null, {}, altbestand(0));
     const [doc] = await sql<{ filename: string }[]>`select filename from documents where id = ${id}`;
     const a = (await aufstellung.arbeitszimmerAufstellungJahr(2025))!;
     const zeilen = alleZeilen(a);
@@ -745,10 +766,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
   it("rechnet den Privatanteil eines Altbestandsbelegs ohne Positionen wie das Journal", async () => {
     // Altbestand mit Privatanteil am Beleg (50 %): gebucht wird über den Prozentsatz am Beleg (privatteil), der Aufwand
     // steht mit seinem betrieblichen Netto, die Entnahme brutto auf 1800. Die Aufstellung zeigt dieselben Werte.
-    const id = await beleg("2025-02-10", [betrieblich(1900, 10_000, null, "Miete AZ")], null, {}, async (docId) => {
-      await sql`delete from document_splits where document_id = ${docId}`;
-      await sql`update documents set category = 'arbeitszimmer', own_account_id = null, private_share = 50 where id = ${docId}`;
-    });
+    const id = await beleg("2025-02-10", [betrieblich(1900, 10_000, null, "Miete AZ")], null, {}, altbestand(50));
     expect(await journalZeilen(id)).toEqual({ privat: 5_950, aufwand: 5_000, vorsteuer: 950 });
     const a = (await aufstellung.arbeitszimmerAufstellungJahr(2025))!;
     const zeilen = alleZeilen(a);
@@ -761,10 +779,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
     // 10,04 € netto und 1,91 € Steuer zu 10 % privat: Das Journal rundet den Prozentsatz getrennt auf Netto und Steuer
     // (belegAnteile) — 1,00 € + 0,19 € privat, 9,04 € netto und 1,72 € Vorsteuer betrieblich. Vom Brutto gerundet wären
     // es 1,20 € privat und 9,03 € netto (bruttoAnteile); die Aufstellung muss die gebuchten Werte tragen.
-    const id = await beleg("2025-02-10", [betrieblich(1900, 1_004, null, "Miete AZ")], null, {}, async (docId) => {
-      await sql`delete from document_splits where document_id = ${docId}`;
-      await sql`update documents set category = 'arbeitszimmer', own_account_id = null, private_share = 10 where id = ${docId}`;
-    });
+    const id = await beleg("2025-02-10", [betrieblich(1900, 1_004, null, "Miete AZ")], null, {}, altbestand(10));
     expect(await journalZeilen(id)).toEqual({ privat: 119, aufwand: 904, vorsteuer: 172 });
     const a = (await aufstellung.arbeitszimmerAufstellungJahr(2025))!;
     const zeilen = alleZeilen(a);
@@ -803,10 +818,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
       [betrieblich(1900, 1_004, null, "Miete AZ"), betrieblich(700, 2_333, null, "Strom AZ"), betrieblich(0, 500, null, "Beitrag AZ")],
       null,
       {},
-      async (docId) => {
-        await sql`delete from document_splits where document_id = ${docId}`;
-        await sql`update documents set category = 'arbeitszimmer', own_account_id = null, private_share = 30 where id = ${docId}`;
-      },
+      altbestand(30),
     );
     const konten = await sql<{ account: string; debit: number; credit: number }[]>`select l.account, l.debit, l.credit
       from journal_lines l join journal_entries e on e.id = l.entry_id
@@ -832,12 +844,9 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
   it("führt einen Altbestandsbeleg mit 100 % Privatanteil nicht im Blatt, das Journal bucht ihn ganz auf 1800", async () => {
     // 100 % privat an einem Altbestandsbeleg: Das Journal setzt den ganzen Bruttobetrag auf 1800 und bucht nichts als
     // Aufwand oder Vorsteuer. Ohne Arbeitszimmer-Journalzeile erscheint der Beleg nicht im Blatt — eine bekannte Grenze,
-    // die nur der Beleg daneben zeigt; dokumentiert in docs/pauschalen.md. Vor #3624 fiel er an derselben Stelle weg.
+    // die nur der Beleg daneben zeigt; dokumentiert in docs/pauschalen-aufstellung-zahlen.md. Vor #3624 fiel er an derselben Stelle weg.
     await beleg("2025-03-10", [betrieblich(1900, 10_000, null, "Miete AZ")]);
-    const id = await beleg("2025-02-10", [betrieblich(1900, 10_000, null, "Miete AZ")], null, {}, async (docId) => {
-      await sql`delete from document_splits where document_id = ${docId}`;
-      await sql`update documents set category = 'arbeitszimmer', own_account_id = null, private_share = 100 where id = ${docId}`;
-    });
+    const id = await beleg("2025-02-10", [betrieblich(1900, 10_000, null, "Miete AZ")], null, {}, altbestand(100));
     expect(await journalZeilen(id)).toEqual({ privat: 11_900, aufwand: 0, vorsteuer: 0 });
     // `belege()` selbst führt den Beleg nicht: die Grenze hängt nicht erst an der Kandidatenauswahl des Blatts
     const { drizzle } = await import("drizzle-orm/postgres-js");
@@ -852,11 +861,8 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
   it("hält einen Altbestandsbeleg unter 100 % Privatanteil in belege(), führt ihn im Blatt aber nicht ohne Aufwandszeile", async () => {
     // 1 Cent netto zu 0 % bei 50 % Privatanteil: Das Journal bucht 1 Cent Entnahme auf 1800 und keinen Aufwand; belege()
     // trägt die Gruppe mit privat 1, weil die Grenze an privateShare === 100 hängt. Das Blatt führt den Beleg nicht, weil
-    // ihm die Arbeitszimmer-Journalzeile fehlt — dieselbe Grenze wie bei 100 % (docs/pauschalen.md).
-    const id = await beleg("2025-02-10", [betrieblich(0, 1, null, "Miete AZ")], null, {}, async (docId) => {
-      await sql`delete from document_splits where document_id = ${docId}`;
-      await sql`update documents set category = 'arbeitszimmer', own_account_id = null, private_share = 50 where id = ${docId}`;
-    });
+    // ihm die Arbeitszimmer-Journalzeile fehlt — dieselbe Grenze wie bei 100 % (docs/pauschalen-aufstellung-zahlen.md).
+    const id = await beleg("2025-02-10", [betrieblich(0, 1, null, "Miete AZ")], null, {}, altbestand(50));
     expect(await journalZeilen(id)).toEqual({ privat: 1, aufwand: 0, vorsteuer: 0 });
     const aufwand = await sql`
       select 1 from journal_lines l join journal_entries e on e.id = l.entry_id
@@ -894,7 +900,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresaufstellung Arbeitszimmer je Journalzei
 
   it("zählt eine eigenständige Privatentnahme ohne Verweis nicht als Privatanteil des Arbeitszimmers", async () => {
     // Eine losgelöste Zeile `privatentnahme` gehört zu keiner Arbeitszimmer-Position; das Journal bucht sie auf 1800, der
-    // Arbeitszimmer-Aufwand bleibt voll betrieblich. Als bekannte Grenze in docs/pauschalen.md beschrieben.
+    // Arbeitszimmer-Aufwand bleibt voll betrieblich. Als bekannte Grenze in docs/pauschalen-aufstellung-zahlen.md beschrieben.
     await beleg("2025-02-10", [
       betrieblich(1900, 10_000, null, "Miete AZ"),
       { category: "software", ownAccountId: null, taxRate: 1900, net: 20_000, description: "Lizenz", parentId: null },

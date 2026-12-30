@@ -1,4 +1,4 @@
-import { formatCurrency, formatQuantityWithUnit } from "@haben/core";
+import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { Accordion, useAbschnitteHalten } from "../../../components/Accordion.tsx";
 import { ContactCombobox } from "../../../components/ContactCombobox.tsx";
@@ -10,7 +10,8 @@ import { bezugKurz } from "../../../components/invoice-editor-abschnitte.ts";
 import { LinesCard } from "../../../components/LinesCard.tsx";
 import { BELEG_NAMEN, BESTAETIGUNG_PLATZHALTER } from "../../../components/beleg-platzhalter-werte.ts";
 import { LETZTES_DATUM } from "../../../lib/jahre.ts";
-import type { ConfirmationFormState, NewConfirmation } from "./neu.tsx";
+import { referenzWerte } from "../../../lib/referenzen.ts";
+import type { ConfirmationFormState, NewConfirmation } from "./-bestaetigung-zustand.ts";
 
 // Karten der neuen Auftragsbestätigung wie im Rechnungseditor (DESIGN.md, Beleg-Editoren): Auftragsdaten, Positionen und das
 // Seltene eingeklappt. Aus einem Angebot stehen dessen Positionen fest da
@@ -71,27 +72,12 @@ export function ConfirmationDetails({ form }: { form: ConfirmationFormState }) {
   );
 }
 
-/** Die Positionen, die der Kunde im Angebot angenommen hat; sie stehen fest */
-export function QuotePositions({ quote }: { quote: NonNullable<NewConfirmation["quote"]> }) {
-  return (
-    <section className="card" aria-labelledby="auswahl">
-      <h2 id="auswahl">Angenommene Positionen</h2>
-      <ul>
-        {quote.lines.map((line) => (
-          <li key={line.position}>
-            {formatQuantityWithUnit(line.quantity, line.unit)} {line.description}
-          </li>
-        ))}
-      </ul>
-      <p>
-        <strong>{formatCurrency(quote.gross, quote.currency)} brutto</strong>
-      </p>
-    </section>
-  );
-}
-
 /** Positionen der direkten Bestätigung, gebaut wie in Rechnung und Serie (LinesCard) */
 export function ConfirmationLines({ form, direct }: { form: ConfirmationFormState; direct: NonNullable<NewConfirmation["direct"]> }) {
+  // Kennzeichen und Arbeitsanteil bringt der Artikel mit. Einmal gezeigt, bleibt die Auswahl stehen, auch auf „Material“.
+  const gekennzeichnet = form.lines.some((line) => line.arbeitskosten);
+  const [mitKosten, setMitKosten] = useState(gekennzeichnet);
+  if (gekennzeichnet && !mitKosten) setMitKosten(true);
   return (
     <LinesCard
       duplizieren
@@ -112,7 +98,7 @@ export function ConfirmationLines({ form, direct }: { form: ConfirmationFormStat
         platzhalter: BESTAETIGUNG_PLATZHALTER,
         platzhalterNamen: BELEG_NAMEN,
       }}
-      arbeitskosten={false}
+      arbeitskosten={mitKosten}
       summe="Gesamtbetrag"
     />
   );
@@ -121,18 +107,18 @@ export function ConfirmationLines({ form, direct }: { form: ConfirmationFormStat
 /** Was selten gebraucht wird, eingeklappt: die Bestellnummer des Kunden */
 export function ConfirmationAbschnitte({ form }: { form: ConfirmationFormState }) {
   const { abschnitt, nachlauf } = useAbschnitteHalten(form.abschnitt, CONFIRMATION_ABSCHNITT_ID);
+  // Aus dem Angebot mit dessen Bestellnummer vorbelegt, je Bestätigung änderbar (#3182)
+  const [orderNumber, setOrderNumber] = form.quote ? [form.selection.orderNumber, form.selection.setOrderNumber] : [form.orderNumber, form.setOrderNumber];
   return (
     <Accordion style={nachlauf ? { marginBottom: nachlauf } : undefined}>
       <EinklappAbschnitt
         titel="Bestellung"
-        kurz={bezugKurz({ buyerOrderReference: form.orderNumber, sellerOrderReference: "", despatchAdviceReference: "", delivery: false })}
+        kurz={bezugKurz({ ...referenzWerte({ buyerOrderReference: orderNumber }), delivery: false })}
         ebene={2}
         {...abschnitt("bestellung")}
       >
         <Field label="Bestellnummer (optional)">
-          {(control) => (
-            <input {...control} name="buyerOrderReference" value={form.orderNumber} onChange={(e) => form.setOrderNumber(e.target.value)} maxLength={100} />
-          )}
+          {(control) => <input {...control} name="buyerOrderReference" value={orderNumber} onChange={(e) => setOrderNumber(e.target.value)} maxLength={100} />}
         </Field>
       </EinklappAbschnitt>
     </Accordion>

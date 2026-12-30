@@ -9,13 +9,16 @@ import type { DocumentFormState } from "./-beleg-zustand.ts";
 import type { Detail } from "./-beleg-vorschau.tsx";
 import { Leistung } from "./-beleg-weitere-angaben.tsx";
 import { Bezahlung } from "./-beleg-bezahlung.tsx";
+import { BelegUmsaetze } from "./-beleg-umsaetze.tsx";
+import type { UmsatzAmBeleg } from "./-beleg-umsatz.ts";
+import { firmaImFormular } from "./-beleg-vorsteuer.ts";
 import { BelegUmsatzsteuer } from "../../../components/BelegUmsatzsteuer.tsx";
 
 /**
  * Erste Karte des Belegformulars (#1975): Lieferant und Rechnungsnummer, Belegdatum und Leistung, Fälligkeit und Bezahlung,
  * Umsatzsteuer; die Kontierung steht in den Positionen, Seltenes in den Abschnitten darunter
  */
-export function Belegdaten({ f, data }: { f: DocumentFormState; data: Detail }) {
+export function Belegdaten({ f, data, onZuordnen }: { f: DocumentFormState; data: Detail; onZuordnen?: (umsatz: UmsatzAmBeleg) => void }) {
   const { fieldsDisabled, invoiceNumber, setInvoiceNumber, documentDate, setDocumentDate, touch } = f;
   return (
     <fieldset className="card" disabled={fieldsDisabled} style={{ margin: 0 }} aria-describedby={extractionSource(data, f.running) ? SOURCE_ID : undefined}>
@@ -66,9 +69,46 @@ export function Belegdaten({ f, data }: { f: DocumentFormState; data: Detail }) 
           {(control) => <DatumFeld {...control} data-fund="dueDate" value={f.dueDate} onChange={touch(f.setDueDate)} disabled={fieldsDisabled} />}
         </Field>
         <Bezahlung f={f} data={data} />
-        <BelegUmsatzsteuer value={f.reverseCharge} onChange={f.chooseReverseCharge} looksLikeReverseCharge={f.looksLikeReverseCharge} />
+        <BelegUmsaetze f={f} data={data} onZuordnen={onZuordnen} />
+        <BelegUmsatzsteuer
+          value={f.reverseCharge}
+          onChange={f.chooseReverseCharge}
+          looksLikeReverseCharge={f.looksLikeReverseCharge}
+          // Wie am Tag der Leistung; mit Vorsteuer gebucht bleibt es bei der Erklärung mit Abzug
+          kleinunternehmer={firmaImFormular(data, f).kleinunternehmer && !(data.document.lockedAt && data.document.vorsteuerAbzug)}
+        />
+        <Referenzen referenzen={data.referenzen} />
       </EditorHeaderGrid>
     </fieldset>
+  );
+}
+
+/** Links wie die Werte in den Feldern darüber; eine lange Nummer bricht um, mehrere Leerzeichen bleiben auch beim Kopieren */
+const WERT_LINKS = { textAlign: "left", overflowWrap: "anywhere", whiteSpace: "pre-wrap" } as const;
+
+/** Bestell- und Lieferscheinnummer der E-Rechnung (#3498): nur zum Lesen, deshalb Name und Wert statt gesperrter Felder; was fehlt, steht nicht da */
+function Referenzen({ referenzen }: { referenzen: Detail["referenzen"] }) {
+  const { buyerOrderReference, despatchAdviceReference } = referenzen;
+  if (!buyerOrderReference && !despatchAdviceReference) return null;
+  return (
+    <dl className="facts">
+      {buyerOrderReference && (
+        <>
+          <dt>Bestellnummer</dt>
+          <dd translate="no" style={WERT_LINKS}>
+            {buyerOrderReference}
+          </dd>
+        </>
+      )}
+      {despatchAdviceReference && (
+        <>
+          <dt>Lieferscheinnummer</dt>
+          <dd translate="no" style={WERT_LINKS}>
+            {despatchAdviceReference}
+          </dd>
+        </>
+      )}
+    </dl>
   );
 }
 
@@ -76,6 +116,7 @@ const SOURCE_ID = "beleg-ausgelesen";
 
 /** Woher die Felder kommen: „mit KI ausgelesen am 05.11.“; von Hand erfasst und während der Auslesung nichts */
 function extractionSource(data: Detail, running: boolean): string | null {
+  if (data.selfBillingNumber) return "von Haben geschrieben";
   const { extractedBy } = data.document;
   if (!extractedBy || extractedBy === "manuell" || running) return null;
   const woher = extractedBy === "ki" ? "mit KI" : `aus ${extractedBy === "zugferd" ? "ZUGFeRD" : "XRechnung"}`;

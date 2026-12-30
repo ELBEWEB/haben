@@ -424,7 +424,7 @@ test("Hinterlegung: Registerangaben in den Firmendaten, Bilanz des Vorjahres als
   expect(await axe(), `/abschluss/${year - 1} Hinterlegung`).toEqual([]);
 
   const [download] = await Promise.all([page.waitForEvent("download"), form.getByRole("button", { name: "Bilanz als PDF herunterladen" }).click()]);
-  expect(download.suggestedFilename()).toBe(`Bilanz-${year - 1}-Hinterlegung.pdf`);
+  expect(download.suggestedFilename()).toBe(`Bilanz-${year - 1}-Hinterlegung-Nordlicht-Software-GmbH.pdf`);
   const stream = await download.createReadStream();
   const chunks: Buffer[] = [];
   for await (const chunk of stream) chunks.push(chunk as Buffer);
@@ -552,7 +552,7 @@ test("Ausschüttung mit Gewinnvortrag buchen, Steuerbescheinigung des Gesellscha
     page.waitForEvent("download"),
     bescheinigungen.getByRole("link", { name: `Steuerbescheinigung ${GESELLSCHAFTERIN} (PDF)` }).click(),
   ]);
-  expect(download.suggestedFilename()).toBe(`Steuerbescheinigung-${heute}-Erika-Gesellschafter.pdf`);
+  expect(download.suggestedFilename()).toBe(`Steuerbescheinigung-${heute}-Erika-Gesellschafter-Nordlicht-Software-GmbH.pdf`);
   const pdf = await readFile((await download.path())!);
   expect(pdf.subarray(0, 5).toString("latin1")).toBe("%PDF-");
   expect(await axe(), "/ausschuettungen mit Ausschüttung").toEqual([]);

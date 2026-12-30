@@ -1,6 +1,7 @@
 import { parseDatevBuchungsstapel } from "@haben/import";
 import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { sperrtest } from "../../testdaten/test-banksperren.ts";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
 import { kleinunternehmerStand } from "./test-umsatz-stand.ts";
 import { mitKontierung } from "../belege/test-kontierung.ts";
@@ -22,7 +23,7 @@ describe.skipIf(!testDatabaseUrl)("DATEV-Export mit Personenkonten (Postgres, #3
   let ledger: typeof import("../buchhaltung/ledger.ts");
   let sql: postgres.Sql;
   const actor = "test-user";
-  const inhaber = { id: actor, role: "inhaber" as const };
+  const inhaber = { id: actor, role: "inhaber" as const, festhalten: true };
   const steuerberatung = { id: "steuerberatung-user", role: "steuerberatung" as const };
   let fileSeq = 0;
 
@@ -208,6 +209,15 @@ describe.skipIf(!testDatabaseUrl)("DATEV-Export mit Personenkonten (Postgres, #3
     expect(await sql`select count(*)::int as n from datev_personenkonten`).toEqual([{ n: 0 }]);
   });
 
+  it("speichert den Schalter „aus Kunden- und Lieferantennummer“ und lässt ihn ohne Angabe stehen (#4174)", async () => {
+    await reset("SKR04", "soll");
+    const nummern = { beraterNr: "29098", mandantNr: "55003" };
+    expect((await datev.datevNumbers()).personenkontoAusNummer).toBe(false);
+    await datev.saveDatevNumbers(actor, { ...nummern, personenkontoAusNummer: true });
+    await datev.saveDatevNumbers(actor, nummern);
+    expect((await datev.datevNumbers()).personenkontoAusNummer).toBe(true);
+  });
+
   it("lehnt ab, wenn einem Vorgang der Kontakt fehlt, mit Liste der Vorgänge, und merkt sich dann keinen Export", async () => {
     await reset("SKR03", "soll");
     await datev.saveDatevNumbers(actor, { beraterNr: "29098", mandantNr: "55003", personenkontenAb: 2026 }, new Date(2026, 0, 1));
@@ -252,6 +262,52 @@ describe.skipIf(!testDatabaseUrl)("DATEV-Export mit Personenkonten (Postgres, #3
     // Ein zweiter Export vergibt nichts neu
     await datev.datevExport(2026, new Date(2026, 9, 5), inhaber);
     expect(await sql`select count(*)::int as n from contacts where debitor_nr is not null or kreditor_nr is not null`).toEqual([{ n: 3 }]);
+  });
+
+  it.each([
+    ["der die Nummern erst vergibt", {}, {}],
+    ["der vorhandene Nummern festschreibt", { debitorNr: 10000 }, { debitorNr: 10001 }],
+  ])("speichert eine Änderung am Kontakt neben einem Export, %s (#4049)", async (_fall, nummerA, nummerB) => {
+    await reset("SKR03", "soll");
+    await datev.saveDatevNumbers(actor, { beraterNr: "29098", mandantNr: "55003", personenkontenAb: 2026 }, new Date(2026, 0, 1));
+    const a = await contacts.createContact(actor, contactInput("A GmbH", nummerA));
+    const b = await contacts.createContact(actor, contactInput("B GmbH", nummerB));
+    await invoice(a.id, 100_00);
+    await invoice(b.id, 50_00);
+    const { gleichzeitig, protokoll } = sperrtest(sql);
+    const fehler = await gleichzeitig(
+      protokoll,
+      () => datev.datevExport(2026, new Date(2026, 9, 4), inhaber),
+      () => contacts.updateContact(actor, b.id, contactInput("B neu GmbH", nummerB)),
+    );
+    expect(fehler).toEqual([]);
+    expect(
+      await sql`select c.name, p.nummer from datev_personenkonten p join contacts c on c.id = p.contact_id and c.debitor_nr = p.nummer order by p.nummer`,
+    ).toEqual([
+      { name: "A GmbH", nummer: 10000 },
+      { name: "B neu GmbH", nummer: 10001 },
+    ]);
+  });
+
+  // Der Beleg hält schon das Änderungsprotokoll, wenn sein Fremdschlüssel den Kontakt braucht. Mit „for update“ in
+  // lockContacts ließe der Export ihn nicht durch und wartete zugleich auf das Protokoll
+  it("lässt einen Lieferschein durch, der gerade zu einem seiner Kontakte entsteht (#4049)", async () => {
+    await reset("SKR03", "soll");
+    await datev.saveDatevNumbers(actor, { beraterNr: "29098", mandantNr: "55003", personenkontenAb: 2026 }, new Date(2026, 0, 1));
+    const a = await contacts.createContact(actor, contactInput("A GmbH"));
+    const b = await contacts.createContact(actor, contactInput("B GmbH"));
+    await invoice(a.id, 100_00);
+    await invoice(b.id, 50_00);
+    const zeilen = { contactId: b.id, lines: [{ description: "Ware", quantity: 1000, unit: "Stk." }] } as never;
+    const entwurf = await invoices.createFreeDeliveryNoteDraft(actor, "2026-10-05", zeilen);
+    const { gleichzeitig, protokoll } = sperrtest(sql);
+    const fehler = await gleichzeitig(
+      protokoll,
+      () => invoices.finalizeDeliveryNote(actor, entwurf.id),
+      () => datev.datevExport(2026, new Date(2026, 9, 4), inhaber),
+    );
+    expect(fehler).toEqual([]);
+    expect(await sql`select debitor_nr from contacts order by debitor_nr`).toEqual([{ debitor_nr: 10000 }, { debitor_nr: 10001 }]);
   });
 
   it("Recht „lesen“: vergibt keine fehlenden Nummern, sondern lehnt mit den Kontakten ab (#452)", async () => {
@@ -309,7 +365,7 @@ describe.skipIf(!testDatabaseUrl)("DATEV-Export mit Personenkonten (Postgres, #3
   }, 30_000);
 
   it("lässt nach Storno und Neuerfassung eines gebuchten Belegs ohne Lieferanten den Export zu, wie die Doku es verspricht", async () => {
-    // docs/auswertungen.md, Personenkonten: „Für einen gebuchten Beleg ohne Lieferanten hilft nur Storno und neu erfassen“
+    // docs/exporte-personenkonten.md, Personenkonten: „Für einen gebuchten Beleg ohne Lieferanten hilft nur Storno und neu erfassen“
     await reset("SKR03", "soll");
     await datev.saveDatevNumbers(actor, { beraterNr: "29098", mandantNr: "55003", personenkontenAb: 2026 }, new Date(2026, 0, 1));
     const lieferant = await contacts.createContact(actor, contactInput("Papierwerk Süd AG", { isCustomer: false, isSupplier: true, kreditorNr: 70001 }));
@@ -327,7 +383,7 @@ describe.skipIf(!testDatabaseUrl)("DATEV-Export mit Personenkonten (Postgres, #3
     expect(saldo("70001")).toBe(-119_00);
   });
 
-  it("Storno im Folgejahr (Zeitraum schon gemeldet): Storno und Neuerfassung geben beide Jahre frei, wie docs/auswertungen.md es beschreibt", async () => {
+  it("Storno im Folgejahr (Zeitraum schon gemeldet): Storno und Neuerfassung geben beide Jahre frei, wie docs/exporte-personenkonten.md es beschreibt", async () => {
     await reset("SKR03", "soll");
     await sql`delete from vat_returns`;
     await datev.saveDatevNumbers(actor, { beraterNr: "29098", mandantNr: "55003", personenkontenAb: 2026 }, new Date(2026, 0, 1));

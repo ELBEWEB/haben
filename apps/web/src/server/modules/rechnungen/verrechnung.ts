@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { formatEuro, invoiceVerrechnungPosting, type Kontenrahmen, type PostingLine, inCents } from "@haben/core";
+import { belegartWorte, formatEuro, invoiceVerrechnungPosting, type Kontenrahmen, type PostingLine, inCents } from "@haben/core";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
@@ -69,6 +69,7 @@ async function rechnung(tx: Tx, id: string, sperren = false) {
       currency: schema.invoices.currency,
       correctsId: schema.invoices.correctsId,
       contactId: schema.invoices.contactId,
+      documentType: schema.invoices.documentType,
     })
     .from(schema.invoices)
     .where(eq(schema.invoices.id, id));
@@ -120,15 +121,16 @@ export async function settleInvoices(actor: string, input: InvoiceSettlementInpu
       .from(schema.invoices)
       .where(and(eq(schema.invoices.kind, "storno"), eq(schema.invoices.status, "final"), inArray(schema.invoices.correctsId, [ziel.id, korrektur.id])));
     if (storni.length > 0) throw new InvoiceSettlementError("Eine der beiden Rechnungen ist storniert; sie lässt sich nicht verrechnen.");
+    const { wort, betrag: belegbetrag } = belegartWorte(ziel.documentType);
     const restZiel = await offenerRest(ziel.id, tx);
     const restKorrektur = await offenerRest(korrektur.id, tx);
-    if (restZiel <= 0) throw new InvoiceSettlementError("Die Rechnung ist bereits ausgeglichen.");
+    if (restZiel <= 0) throw new InvoiceSettlementError(`Die ${wort} ist bereits ausgeglichen.`);
     if (restKorrektur >= 0) throw new InvoiceSettlementError("Die Korrektur ist bereits erledigt.");
     // Aufhebung des ganzen Belegs ist ein Storno, keine Verrechnung (Entscheidung in #877). Eine Korrektur, die über den
     // Rechnungsbetrag hinausgeht, bleibt dagegen eine Verrechnung: Der Überschuss ist das Guthaben des Kunden.
     if (restZiel === ziel.gross && Math.abs(korrektur.gross) === ziel.gross) {
       throw new InvoiceSettlementError(
-        "Eine Korrektur über den vollen, noch unbezahlten Rechnungsbetrag ist ein Storno; storniere die Rechnung, statt sie zu verrechnen.",
+        `Eine Korrektur über den vollen, noch unbezahlten ${belegbetrag} ist ein Storno; storniere die ${wort}, statt sie zu verrechnen.`,
       );
     }
     const moeglich = Math.min(restZiel, -restKorrektur);
@@ -148,14 +150,26 @@ export async function settleInvoices(actor: string, input: InvoiceSettlementInpu
     // Betrag mit dem Vorzeichen einer Zahlung: positiv bei der Rechnung, deren offener Rest sinkt, negativ bei der
     // Korrektur, deren Guthaben sich abbaut. Aus den offenen Resten gebildet, nicht aus der Rolle des geöffneten Belegs.
     // Tilgt die Verrechnung den Anspruch einer Korrektur ohne Kennzeichen, ändert sich die bis zur Rückzahlung gehaltene Steuer
-    const rows = await withAdvanceVatChange(tx, korrektur.id, () =>
-      tx
-        .insert(schema.invoiceSettlements)
-        .values([
-          { invoiceId: ziel.id, counterInvoiceId: korrektur.id, settlementId, date: parsed.date, amount: parsed.amount, note: parsed.note, createdBy: actor },
-          { invoiceId: korrektur.id, counterInvoiceId: ziel.id, settlementId, date: parsed.date, amount: -parsed.amount, note: parsed.note, createdBy: actor },
-        ])
-        .returning({ id: schema.invoiceSettlements.id }),
+    const rows = await withAdvanceVatChange(
+      tx,
+      korrektur.id,
+      () =>
+        tx
+          .insert(schema.invoiceSettlements)
+          .values([
+            { invoiceId: ziel.id, counterInvoiceId: korrektur.id, settlementId, date: parsed.date, amount: parsed.amount, note: parsed.note, createdBy: actor },
+            {
+              invoiceId: korrektur.id,
+              counterInvoiceId: ziel.id,
+              settlementId,
+              date: parsed.date,
+              amount: -parsed.amount,
+              note: parsed.note,
+              createdBy: actor,
+            },
+          ])
+          .returning({ id: schema.invoiceSettlements.id }),
+      { verrechnetAm: parsed.date },
     );
     const company = await openBooks(tx);
     const beschreibung = `Verrechnung · Rechnung ${ziel.number} mit Korrektur ${korrektur.number}`;
@@ -245,32 +259,36 @@ export async function reverseInvoiceSettlement(actor: string, id: string, date: 
     if (parsed.date > today()) throw new InvoiceSettlementError("Das Datum der Aufhebung liegt in der Zukunft.");
     const aufhebung = (alt: string) => (parsed.note ? `Aufhebung: ${alt} (${parsed.note})` : `Aufhebung: ${alt}`);
     const settlementId = randomUUID();
-    const gegen = await withAdvanceVatChange(tx, row.invoiceId, () =>
-      tx
-        .insert(schema.invoiceSettlements)
-        .values([
-          {
-            invoiceId: row.invoiceId,
-            counterInvoiceId: row.counterInvoiceId,
-            settlementId,
-            date: parsed.date,
-            amount: -row.amount,
-            note: aufhebung(row.note),
-            reversesId: row.id,
-            createdBy: actor,
-          },
-          {
-            invoiceId: partner.invoiceId,
-            counterInvoiceId: partner.counterInvoiceId,
-            settlementId,
-            date: parsed.date,
-            amount: -partner.amount,
-            note: aufhebung(partner.note),
-            reversesId: partner.id,
-            createdBy: actor,
-          },
-        ])
-        .returning({ id: schema.invoiceSettlements.id }),
+    const gegen = await withAdvanceVatChange(
+      tx,
+      row.invoiceId,
+      () =>
+        tx
+          .insert(schema.invoiceSettlements)
+          .values([
+            {
+              invoiceId: row.invoiceId,
+              counterInvoiceId: row.counterInvoiceId,
+              settlementId,
+              date: parsed.date,
+              amount: -row.amount,
+              note: aufhebung(row.note),
+              reversesId: row.id,
+              createdBy: actor,
+            },
+            {
+              invoiceId: partner.invoiceId,
+              counterInvoiceId: partner.counterInvoiceId,
+              settlementId,
+              date: parsed.date,
+              amount: -partner.amount,
+              note: aufhebung(partner.note),
+              reversesId: partner.id,
+              createdBy: actor,
+            },
+          ])
+          .returning({ id: schema.invoiceSettlements.id }),
+      { verrechnetAm: parsed.date },
     );
     const company = await openBooks(tx);
     for (const [i, verrechnung] of [row, partner].entries()) {

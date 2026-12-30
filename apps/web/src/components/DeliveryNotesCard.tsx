@@ -1,8 +1,11 @@
+import { type Belegart, belegartWorte } from "@haben/core";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { formatDate } from "../lib/format.ts";
 import { useAction } from "../lib/use-action.ts";
 import { newDeliveryNote, newInvoiceDeliveryNote } from "../server/functions/delivery-notes.ts";
+import type { Aufklappen } from "./firma/EinklappAbschnitt.tsx";
+import { KarteOderAbschnitt } from "./KarteOderAbschnitt.tsx";
 import { NoticeBanner } from "./NoticeBanner.tsx";
 import { BillingStatus } from "./QuoteStatus.tsx";
 
@@ -20,20 +23,29 @@ interface Note {
 }
 
 /** Woraus ein neuer Lieferschein entsteht: Auftragsbestätigung (#2479) oder festgeschriebene Rechnung (#2995) */
-type Quelle = { confirmationId: string } | { invoiceId: string };
+type Quelle = { confirmationId: string } | { invoiceId: string; art?: Belegart };
 
 const LEER = {
   confirmation: "Noch kein Lieferschein. Ein neuer übernimmt die Positionen der Auftragsbestätigung mit der Menge, die noch offen ist.",
-  invoice: "Noch kein Lieferschein. Ein neuer übernimmt die Positionen der Rechnung ohne Preise.",
   quote: "Noch kein Lieferschein. Lieferscheine legst du an der Auftragsbestätigung an.",
 };
 
 /**
  * Lieferscheine zu einer Auftragsbestätigung (#2479) oder Rechnung (#2995): jeder mit eigener Nummer; aus der Bestätigung
  * schlägt ein neuer die offenen Mengen vor. Am Angebot ohne `quelle`: dort entstehen sie an der Bestätigung, die Karte
- * nennt nur, was es gibt.
+ * nennt nur, was es gibt. An der Rechnung ist sie mit `aufklappen` ein Abschnitt im `Accordion`.
  */
-export function DeliveryNotesCard({ notes, quelle, canCreate = false }: { notes: Note[]; quelle?: Quelle; canCreate?: boolean }) {
+export function DeliveryNotesCard({
+  notes,
+  quelle,
+  canCreate = false,
+  aufklappen,
+}: {
+  notes: Note[];
+  quelle?: Quelle;
+  canCreate?: boolean;
+  aufklappen?: Aufklappen;
+}) {
   const navigate = useNavigate();
   const ausBestaetigung = useServerFn(newDeliveryNote);
   const ausRechnung = useServerFn(newInvoiceDeliveryNote);
@@ -44,12 +56,15 @@ export function DeliveryNotesCard({ notes, quelle, canCreate = false }: { notes:
       await navigate({ to: "/lieferscheine/$id", params: { id: draft.id } });
     });
   return (
-    <section className="card" aria-labelledby="delivery-notes-heading">
-      <h2 id="delivery-notes-heading">Lieferscheine</h2>
+    <KarteOderAbschnitt id="delivery-notes-heading" titel="Lieferscheine" kurz={notes.length ? `${notes.length} erfasst` : ""} aufklappen={aufklappen}>
       <NoticeBanner notice={notice} />
       {notes.length === 0 ? (
         <p className="small muted" style={{ margin: 0 }}>
-          {LEER[!quelle ? "quote" : "invoiceId" in quelle ? "invoice" : "confirmation"]}
+          {!quelle
+            ? LEER.quote
+            : "invoiceId" in quelle
+              ? `Noch kein Lieferschein. Ein neuer übernimmt die Positionen der ${belegartWorte(quelle.art).wort} ohne Preise.`
+              : LEER.confirmation}
         </p>
       ) : (
         notes.map((note) => (
@@ -76,6 +91,6 @@ export function DeliveryNotesCard({ notes, quelle, canCreate = false }: { notes:
           </button>
         </div>
       )}
-    </section>
+    </KarteOderAbschnitt>
   );
 }
