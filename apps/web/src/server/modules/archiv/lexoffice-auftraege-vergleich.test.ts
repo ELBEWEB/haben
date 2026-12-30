@@ -70,6 +70,24 @@ describe("sameOrderDocument: derselbe Weg", () => {
     const umgekehrt = Object.fromEntries(Object.entries({ ...ohne, remark: "" }).reverse());
     expect(gleich("quotation", [{ ...ohne, remark: null }, "api"], [umgekehrt, "api"])).toBe(true);
   });
+
+  it("Sicherung zu Sicherung: die eingebettete Web-Rohantwort (web, inkl. files und billingStatus) zählt nicht", () => {
+    const ohnePdf = {
+      ...AUS_SICHERUNG,
+      voucherStatus: "open",
+      importedVia: "web",
+      quelle: "lexware-web",
+      web: { list: { billingStatus: "open" }, files: [] },
+    };
+    const mitPdf = {
+      ...AUS_SICHERUNG,
+      voucherStatus: "accepted",
+      quelle: "lexware-web",
+      web: { list: { billingStatus: "accepted" }, files: [{ role: "pdf", path: "dateien/1/AG0001.pdf" }] },
+    };
+    expect(gleich("quotation", [ohnePdf, "web"], [mitPdf, "web"])).toBe(true);
+    expect(gleich("quotation", [ohnePdf, "web"], [{ ...mitPdf, remark: "Geänderter Schlusstext" }, "web"])).toBe(false);
+  });
 });
 
 describe("sameOrderDocument: von der Public API zur Sicherung und zurück", () => {

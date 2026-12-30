@@ -13,7 +13,7 @@ import { db, schema } from "../../db/index.ts";
 import type { LexofficeImportProgress } from "../../db/schema.ts";
 import { attachOrderFiles, isPdfFile, storeLegacyOrder, type LegacyOriginalFile } from "./legacy-store.ts";
 import { type OrderVia, sameOrderDocument } from "./lexoffice-auftraege-vergleich.ts";
-import { LexofficeError, progressMessage, storable } from "./umzug-gemeinsam.ts";
+import { LexofficeError, progressMessage, storableText } from "./umzug-gemeinsam.ts";
 import type { Save } from "./umzug-lauf.ts";
 
 /*
@@ -65,7 +65,7 @@ export async function importLexofficeOrders(
         continue;
       }
       if (blocked.has(listed.voucherType)) continue;
-      const item: Item = { id: listed.id, type: listed.voucherType, number: storable(listed.voucherNumber ?? "") };
+      const item: Item = { id: listed.id, type: listed.voucherType, number: storableText(listed.voucherNumber ?? "") };
       try {
         const outcome = await importOrder(actor, importId, client, item);
         if (outcome === "known" || outcome === "pdfNachgeholt") result.known += 1;
@@ -74,14 +74,14 @@ export async function importLexofficeOrders(
         if (outcome === "pdfNachgeholt") result.pdfNachgeholt += 1;
       } catch (error) {
         if (endsRun(error, signal)) throw error;
-        progress.failed.push(storable(forbidden(error) ? blockedType(blocked, item.type) : notImported(item, error)));
+        progress.failed.push(storableText(forbidden(error) ? blockedType(blocked, item.type) : notImported(item, error)));
       }
       await save();
     }
   } catch (error) {
     if (endsRun(error, signal)) throw error;
     progress.failed.push(
-      storable({
+      storableText({
         lexofficeId: "lexoffice/auftragsdokumente",
         number: "Auftragsdokumente",
         message: forbidden(error) ? noAccess("Angebote, Auftragsbestätigungen und Lieferscheine") : progressMessage(error),
@@ -108,7 +108,7 @@ function blockedType(blocked: Set<LexOrderDocumentType>, type: LexOrderDocumentT
 async function pdfOf(client: LexofficeSource, item: Item, number: string): Promise<LegacyOriginalFile[]> {
   const download = await client.orderDocumentPdf(item.type, item.id);
   if (!download || !isPdfFile(download.bytes)) return [];
-  const filename = storable(download.filename ?? `${number || item.id}.pdf`);
+  const filename = storableText(download.filename ?? `${number || item.id}.pdf`);
   return [{ role: "pdf", sourceFileId: null, filename, mimeType: "application/pdf", bytes: download.bytes }];
 }
 
@@ -119,7 +119,7 @@ async function importOrder(actor: string, importId: string, client: LexofficeSou
     .from(schema.legacyOrderDocuments)
     .where(eq(schema.legacyOrderDocuments.externalId, externalId));
   if (known) return (await retryPdf(actor, client, item, known)) ? "pdfNachgeholt" : "known";
-  const mapped = mapOrderDocument(item.type, storable(await client.orderDocument(item.type, item.id)), item.id);
+  const mapped = mapOrderDocument(item.type, storableText(await client.orderDocument(item.type, item.id)), item.id);
   if (!mapped) throw new LexofficeError("Belegdatum fehlt oder ist ungültig.");
   const files = await pdfOf(client, item, mapped.number);
   const stored = await withActor(actor, async (tx) => {
@@ -154,7 +154,7 @@ async function retryPdf(actor: string, client: LexofficeSource, item: Item, know
   if (files.length === 0) return false;
   const via = known.raw.importedVia === "api" || known.raw.importedVia === "web" ? known.raw.importedVia : null;
   // Wie gespeichert: ohne undefined und ohne Zeichen, die Postgres ablehnt
-  const current: Record<string, unknown> = storable(await client.orderDocument(item.type, item.id));
+  const current: Record<string, unknown> = storableText(await client.orderDocument(item.type, item.id));
   if (!sameOrderDocument(item.type, { raw: known.raw, via }, { raw: current, via: viaOf(client) }))
     throw new LexofficeError("Seit der Archivierung in Lexware Office geändert. PDF nach Prüfung von Hand nachreichen.");
   return (await withActor(actor, (tx) => attachOrderFiles(tx, known.id, files, "lexoffice"))) > 0;

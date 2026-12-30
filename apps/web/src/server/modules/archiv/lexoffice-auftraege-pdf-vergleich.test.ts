@@ -55,14 +55,18 @@ describe.skipIf(!testDatabaseUrl)("Auftragsdokumente aus Lexware Office: Verglei
       sleep: async () => {},
     });
   /** Dasselbe Angebot in der Form der Web-Oberfläche: gleiche Nummer, gleiches Datum, gleiche Anschrift, gleiche Position, gleiche Summen */
-  const sicherung = (mitPdf: boolean) => {
+  const sicherung = (mitPdf: boolean, status?: string) => {
     const web = fixture("lexoffice-web/quotation.json") as { list: Record<string, unknown>; document: { voucher: Record<string, unknown> } };
     const contactId = (QUOTATION.address as { contactId: string }).contactId;
     const pfad = `dateien/${ID}/1-Angebot_AG0001.pdf`;
     const eintrag = {
       ...web,
-      list: { ...web.list, entityId: ID, contactId },
-      document: { ...web.document, salesVoucherId: ID, voucher: { ...web.document.voucher, contactId, voucherDate: QUOTATION.voucherDate } },
+      list: { ...web.list, entityId: ID, contactId, ...(status ? { billingStatus: status } : {}) },
+      document: {
+        ...web.document,
+        salesVoucherId: ID,
+        voucher: { ...web.document.voucher, contactId, voucherDate: QUOTATION.voucherDate, ...(status ? { voucherStatus: status } : {}) },
+      },
       files: mitPdf ? [{ path: pfad, role: "pdf", mimeType: "application/pdf", filename: "Angebot_AG0001.pdf" }] : [],
     };
     return importPkg.webExportSource({
@@ -131,5 +135,13 @@ describe.skipIf(!testDatabaseUrl)("Auftragsdokumente aus Lexware Office: Verglei
     expect(progress.failed).toEqual([]);
     expect(progress.lexofficeOrders).toEqual({ imported: 0, known: 1, withoutPdf: 0, pdfNachgeholt: 1 });
     expect(await dateien()).toEqual(["AG0001.pdf"]);
+  });
+
+  it("holt das fehlende PDF aus einer neuen Sicherung nach, wenn das unveränderte Angebot zuvor aus einer Sicherung ohne PDF archiviert wurde", async () => {
+    expect((await lauf(sicherung(false, "open"))).lexofficeOrders).toMatchObject({ imported: 1, withoutPdf: 1 });
+    const progress = await lauf(sicherung(true, "accepted"));
+    expect(progress.failed).toEqual([]);
+    expect(progress.lexofficeOrders).toEqual({ imported: 0, known: 1, withoutPdf: 0, pdfNachgeholt: 1 });
+    expect(await dateien()).toEqual(["Angebot_AG0001.pdf"]);
   });
 });

@@ -137,7 +137,7 @@ export function indexXml(info: IndexInfo & { tabellen: Tabelle[] }): string {
 const ORIGINALE = [
   /^lexoffice\/(originale|belege)\//,
   /^(sevdesk|fastbill|moco|papierkram|lexoffice)\/auftraege\//,
-  /^belege\/(?!belege\.csv$|verrechnungen\.csv$)/,
+  /^belege\/(?!(belege|bewirtung|verrechnungen)\.csv$)/,
 ];
 
 const istEigeneCsv = (path: string) => path.endsWith(".csv") && !ORIGINALE.some((muster) => muster.test(path));

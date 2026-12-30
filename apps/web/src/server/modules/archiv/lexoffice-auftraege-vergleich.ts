@@ -11,8 +11,11 @@ import { lexDate, type LexOrderDocumentType } from "@haben/import";
 
 export type OrderVia = "api" | "web";
 
-/** Ändert sich, ohne dass das PDF ein anderes wird: Status, Version, Änderungszeit, Archiv-Kennzeichen, Dateien, verknüpfte Belege */
-const VOLATILE = new Set(["voucherStatus", "updatedDate", "version", "archived", "files", "relatedVouchers", "importedVia"]);
+/**
+ * Ändert sich, ohne dass das PDF ein anderes wird: Status, Version, Änderungszeit, Archiv-Kennzeichen, Dateien, verknüpfte
+ * Belege sowie die eingebettete Rohantwort `web` der Sicherung (sie trägt `files` und `list.billingStatus` mit).
+ */
+const VOLATILE = new Set(["voucherStatus", "updatedDate", "version", "archived", "files", "relatedVouchers", "importedVia", "web"]);
 
 const TEXTS = ["voucherNumber", "title", "introduction", "remark"] as const;
 const ADDRESS = ["name", "supplement", "street", "zip", "city", "countryCode", "contactPerson"] as const;
